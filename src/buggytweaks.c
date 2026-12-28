@@ -157,15 +157,28 @@
  * Depth draws. The second, depth-only draw of an opaque polygon (see Depth buffer) makes dgVoodoo end its batch and
  * change state twice for each polygon. Its only effect is on the depth test of polygons drawn later, so it is left
  * out where no later one could fail against it: none that overlaps it on screen is farther by more than the tolerance
- * anywhere (decided from the whole batch before its first draw). The picture is the same (INI DepthSkip). */
+ * anywhere (decided from the whole batch before its first draw). The picture is the same (INI DepthSkip).
+ *
+ * Interpolation (INI FrameRate). The logic stays at LogicRate steps per second with one frame of the game's own per step;
+ * between two of those, FrameRate / LogicRate - 1 more frames are rendered for real, with the camera and the cars
+ * between the two steps' drawn poses. The game draws a step's frame and shows it at the next step (PutDispEnv, right
+ * after the limiter), so the time in between is free for them and no delay is added. At the limiter's return (the three
+ * calls in FUN_00407F8E), with the next step's frame already built: the finished frame is shown, and for each
+ * intermediate one the game's data goes back to what it was when that step's scene building started (so every counter,
+ * particle, sprite animation and random number is the same), the three 3D builders run again (sky, world, effects)
+ * with the poses in between into the other buffer's ordering table and primitives, the list is walked as the game
+ * does, the game's data is put back, and the step's own 2D list (HUD, pop-ups) is walked as it is. Sounds are not
+ * started again. Races only: menus, pause, split screen, network games and camera cuts stay at the step rate, and so
+ * does any step whose extra frames would not fit in its time. */
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <math.h>
 #include <x86intrin.h>
+#include <emmintrin.h>
 
-#define VERSION "0.10.13"
+#define VERSION "0.11.0"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -226,11 +239,13 @@ static void TLog(const char *fmt, ...)
  * near, screen and own. */
 #define PROF_SLOW_MS  17.5
 enum { P_DRAW3D, P_WALK, P_PRECLIP, P_NEAR, P_SCREEN, P_OWN, P_FINISH, P_PROJ, P_RECORD, P_SUB, P_FINE, P_CAM, P_CARS,
-       P_BATCH, P_ZPLAN, P_ZPASS, P_ZCLEAR, P_N };
-enum { C_POLYS, C_PROJ, C_NEAR, C_SCREEN, C_CELLS, C_ZDRAW, C_ZWRITE, C_ZSKIP, C_N };
+       P_BATCH, P_ZPLAN, P_ZPASS, P_ZCLEAR, P_INTER, P_STATE, P_WAIT, P_N };
+enum { C_POLYS, C_PROJ, C_NEAR, C_SCREEN, C_CELLS, C_ZDRAW, C_ZWRITE, C_ZSKIP, C_INTER, C_N };
 static const char *const g_pname[P_N] = {"draw3d", "walk", "preclip", "near", "screen", "own", "finish", "proj",
-                                         "record", "sub", "fine", "cam", "cars", "batch", "zplan", "zpass", "zclear"};
-static const char *const g_cname[C_N] = {"polys", "proj", "near", "screen", "cells", "ztest", "zwrite", "zskip"};
+                                         "record", "sub", "fine", "cam", "cars", "batch", "zplan", "zpass", "zclear",
+                                         "inter", "state", "wait"};
+static const char *const g_cname[C_N] = {"polys", "proj", "near", "screen", "cells", "ztest", "zwrite", "zskip",
+                                         "extra"};
 static int g_profile;
 static unsigned long long g_pt[P_N];
 static unsigned int g_pc[C_N];
@@ -275,6 +290,7 @@ static void ProfileFrame(LONGLONG entered, unsigned int steps)
             csum[i] += count[i];
             if (count[i] > cmax[i]) cmax[i] = count[i];
         }
+        busy -= ms[P_WAIT];              /* the waits between a step's frames are idle time */
         frames++;
         sum_frame += frame;
         sum_busy += busy;
@@ -316,12 +332,28 @@ static void ReadIni(void)
     g_rate = r;
 }
 
+static LONGLONG g_due;              /* when the step being run fell due */
+static unsigned int g_steps = 1;    /* and how many steps the limiter returned */
+
+/* Wait until the performance counter reaches "due"; the CPU is given away while there is time. */
+static void WaitUntil(LONGLONG due)
+{
+    LARGE_INTEGER now;
+    for (;;) {
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart >= due)
+            break;
+        if (due - now.QuadPart > g_freq.QuadPart / 500)   /* more than 2 ms to go: give the CPU away */
+            Sleep(1);
+    }
+}
+
 /* Wait until at least one logic step is due; return how many are (the game runs them, then draws one frame). */
 unsigned int __cdecl __attribute__((force_align_arg_pointer)) Timing(void)
 {
     static LONGLONG last;
     LARGE_INTEGER now;
-    LONGLONG step = g_freq.QuadPart / g_rate, due;
+    LONGLONG step = g_freq.QuadPart / g_rate;
     unsigned int steps;
     DWORD tick;
     static DWORD flushed;
@@ -337,20 +369,16 @@ unsigned int __cdecl __attribute__((force_align_arg_pointer)) Timing(void)
     }
     if (!last)
         last = now.QuadPart - step;
-    for (;;) {
-        due = last + step;
-        if (now.QuadPart >= due)
-            break;
-        if (due - now.QuadPart > g_freq.QuadPart / 500)   /* more than 2 ms to go: give the CPU away */
-            Sleep(1);
-        QueryPerformanceCounter(&now);
-    }
+    WaitUntil(last + step);
+    QueryPerformanceCounter(&now);
     steps = (unsigned int)((now.QuadPart - last) / step);
     if (steps > 5) {                 /* a stall (loading, window moved): do not fast-forward through it */
         steps = 1;
         last = now.QuadPart;
     } else
         last += (LONGLONG)steps * step;   /* keep the time left over */
+    g_due = last;
+    g_steps = steps;
     tick = GetTickCount();
     *(volatile DWORD *)TICK_NOW = tick;
     *(volatile DWORD *)TICK_LAST = tick;
@@ -554,7 +582,10 @@ static int g_nearclip;              /* near clipping plane in view units, 0 off 
 #define CLAMP_ALL     (0x400 * SUBPIXEL)  /* the projection's clamp */
 
 typedef struct { unsigned int key, w, frame; } Depth;   /* w 0: two depths at one point */
-static Depth g_depth[DEPTH_SIZE];
+/* The recorded points exist twice: bank 0 for the game's own frames, bank 1 for the intermediate ones, so that
+ * rendering those does not touch what the step's frame, built before them and drawn after them, recorded. */
+#define BANKS         2
+static Depth g_depth_bank[BANKS][DEPTH_SIZE], *g_depth = g_depth_bank[0];
 
 static unsigned int DepthKey(int x, int y)
 {
@@ -610,7 +641,7 @@ static int DepthGet(unsigned int key)
 #define VIEW_CANDS    4
 
 typedef struct { unsigned int key, frame; int v[3]; short cx, cy; } View;
-static View g_view[DEPTH_SIZE];
+static View g_view_bank[BANKS][DEPTH_SIZE], *g_view = g_view_bank[0];
 
 static void ViewPut(unsigned int key, const long long *v, int cx, int cy)
 {
@@ -659,9 +690,9 @@ static int Clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; 
 
 typedef struct { View view; unsigned int cell, w; } Record;   /* view.key: the point; cell: as a cell clamps it */
 typedef struct { const unsigned char *prim; unsigned int seq, frame; int car; } Added;
-static Record g_rec[REC_SIZE];
+static Record g_rec_bank[BANKS][REC_SIZE], *g_rec = g_rec_bank[0];
 static unsigned int g_seq;                /* projections recorded so far */
-static Added g_added[65536];
+static Added g_added_bank[BANKS][65536], *g_added = g_added_bank[0];
 
 static void RecordPut(unsigned int key, unsigned int cell, unsigned int w, const long long *v, int cx, int cy)
 {
@@ -1083,7 +1114,7 @@ typedef struct {
     int fine;                       /* duv holds what to add to each vertex's u, v, in 1/16 texel */
     short duv[4][2];
 } Cell;
-static Cell g_cell[CELL_SLOTS];
+static Cell g_cell_bank[BANKS][CELL_SLOTS], *g_cell = g_cell_bank[0];
 static int g_cells;                 /* bug.exe is patched */
 static int g_cells_ready;           /* and the renderer is hooked: the cells are not inset there */
 static int g_cell_parent;           /* the running subdivider got the inset copy */
@@ -2669,15 +2700,239 @@ static void CamRelease(SteadyCam *s, unsigned char *cam)
             *CamMatrix(cam, i) = s->game.m[i];
 }
 
+/* Interpolation (see the top) */
+#define CUR_BUFFER    0x008B1330u       /* 0 or 1: the buffers in use this frame */
+#define CUR_CDB       0x00AE07D8u       /* -> its primitives and 2D lists */
+#define CDB_FIRST     0x0095B868u
+#define CDB_SIZE      0x000C27B8u
+#define CDB_PRIMS     0x244u            /* first primitive; the next free one is at CDB_NEXT */
+#define CDB_NEXT      0xC27A4u
+#define CDB_2D_LIST   0x1E4u
+#define CDB_2D_ENV    0x1E8u
+#define CAM_OT        0x008B9CD4u       /* the first camera's +0x89A0: its draw environment and 3D ordering table */
+#define OT_FIRST      0x008B140Cu
+#define OT_SIZE       0x4464u
+#define OT_LIST       0x5Cu
+#define OT_DEPTH      0x00AE13FCu
+#define ENV_CLEAR     0x18u             /* byte PutDrawEnv clears */
+#define GAME_STATE    0x00AE3DA0u       /* 6, 7: in a race */
+#define PAUSE_MENU    0x00AE1740u
+#define PAUSED        0x00AE1741u
+#define NETWORK       0x004B2490u
+#define NO_DRAW       0x004A0094u       /* not 0: the window is away, nothing is drawn */
+#define VIDEO_MODE    0x004A00C0u       /* 0x69: 3dfx */
+#define BUDGET        0x004B5CB8u       /* primitives a list walk may still draw */
+#define FLIP_PTR      0x00688C34u       /* r_3dfx2's Flip: show the back buffer, clear the next */
+
+static int g_parts = 1;             /* frames shown per step (INI FrameRate / LogicRate), 1: no interpolation */
+int g_replay;                       /* the builders are running for an intermediate frame */
+static unsigned int g_step = 2;     /* race frames built, to know that two poses are consecutive */
+static int g_planned;               /* the state before this step's scene building is saved */
+static int g_steadycam;             /* INI SteadyCamera */
+static double g_cost;               /* what one intermediate frame took lately, in performance counts */
+static LONGLONG g_left;             /* when the race frame's limiter call was last returned from */
+static double g_work;               /* the game's own work between two of those */
+
+/* The game's data: everything but the two primitive buffers (the step's frame stays in one, the intermediate frames
+ * go into the other) and the sound structures, which the sound thread writes. */
+static const struct { unsigned int from, to; } g_region[] = {
+    {0x004A0000u, 0x008A7000u}, {0x008A9000u, CDB_FIRST}, {CDB_FIRST + 2 * CDB_SIZE, 0x00AE6000u}};
+#define REGIONS       3
+#define BLOCK         1024u
+#define STATE_MAX     0x00646000u
+static unsigned char *g_before;     /* the data as the scene building found it */
+static unsigned char *g_after;      /* the blocks that have changed since, as they are now */
+static unsigned char g_changed[STATE_MAX / BLOCK + REGIONS];
+static int *g_seed;                 /* the C library's random seed, on the heap */
+static int g_seed_before;
+
+__attribute__((target("sse2"))) static int Same(const unsigned char *a, const unsigned char *b, unsigned int n)
+{
+    unsigned int i;
+    for (i = 0; i + 64 <= n; i += 64) {
+        __m128i x = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(a + i)), _mm_loadu_si128((const __m128i *)(b + i)));
+        __m128i y = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(a + i + 16)),
+                                  _mm_loadu_si128((const __m128i *)(b + i + 16)));
+        __m128i z = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(a + i + 32)),
+                                  _mm_loadu_si128((const __m128i *)(b + i + 32)));
+        __m128i w = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(a + i + 48)),
+                                  _mm_loadu_si128((const __m128i *)(b + i + 48)));
+        x = _mm_or_si128(_mm_or_si128(x, y), _mm_or_si128(z, w));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(x, _mm_setzero_si128())) != 0xFFFF)
+            return 0;
+    }
+    return i == n || !memcmp(a + i, b + i, n - i);
+}
+
+static int *RandSeed(void)
+{
+    return (int *)(((unsigned char *(__cdecl *)(void))0x00480350u)() + 0x14);
+}
+
+static void StateSave(void)
+{
+    unsigned char *to = g_before;
+    unsigned long long began = PStart();
+    int r;
+    for (r = 0; r < REGIONS; r++) {
+        unsigned int n = g_region[r].to - g_region[r].from;
+        memcpy(to, (const void *)(UINT_PTR)g_region[r].from, n);
+        to += n;
+    }
+    g_seed = RandSeed();
+    g_seed_before = *g_seed;
+    PEnd(P_STATE, began);
+}
+
+/* enter: put the saved data back, keeping what differs; else: put the kept data back again. */
+static void StateSwap(int enter)
+{
+    unsigned long long began = PStart();
+    unsigned int at = 0, block = 0, off;
+    static int seed_after;
+    int r;
+    for (r = 0; r < REGIONS; r++) {
+        unsigned char *mem = (unsigned char *)(UINT_PTR)g_region[r].from;
+        unsigned int size = g_region[r].to - g_region[r].from;
+        for (off = 0; off < size; off += BLOCK, block++) {
+            unsigned int n = size - off < BLOCK ? size - off : BLOCK;
+            const unsigned char *before = g_before + at + off;
+            if (enter) {
+                g_changed[block] = !Same(mem + off, before, n);
+                if (g_changed[block]) {
+                    memcpy(g_after + at + off, mem + off, n);
+                    memcpy(mem + off, before, n);
+                }
+            } else {
+                const unsigned char *want = g_changed[block] ? g_after + at + off : before;
+                if (!Same(mem + off, want, n))
+                    memcpy(mem + off, want, n);
+            }
+        }
+        at += size;
+    }
+    if (enter) {
+        seed_after = *g_seed;
+        *g_seed = g_seed_before;
+    } else
+        *g_seed = seed_after;
+    PEnd(P_STATE, began);
+}
+
+static unsigned int g_interp_states;  /* TEMP test (INI InterpStates, a bit per extra game state, e.g. 4 = state 2) */
+
+static int InRace(void)
+{
+    unsigned int state = *(volatile unsigned int *)GAME_STATE;
+    return (state == 6 || state == 7 || (g_interp_states >> state & 1)) && !*(volatile unsigned char *)PAUSE_MENU &&
+           !*(volatile unsigned char *)PAUSED && !*(volatile int *)CAM_SPLIT && !*(volatile int *)NETWORK &&
+           !*(volatile int *)NO_DRAW && *(volatile int *)VIDEO_MODE == 0x69;
+}
+
+/* The camera as drawn in the last two steps */
+typedef struct { unsigned int step; Pose pose; } CamShot;
+static CamShot g_shot[2];           /* 0: the step before, 1: this one */
+
+static void CamRecord(unsigned char *cam)
+{
+    Pose *p = &g_shot[1].pose;
+    int i;
+    g_shot[0] = g_shot[1];
+    p->view = *(int *)(cam + CAM_VIEW);
+    memcpy(p->pos, cam + CAM_POS, sizeof p->pos);
+    memcpy(p->box, cam + CAM_BOX, sizeof p->box);
+    for (i = 0; i < 27; i++)
+        p->m[i] = *CamMatrix(cam, i);
+    g_shot[1].step = g_step;
+}
+
+/* 1 if the camera jumped or changed between the last two steps: nothing lies in between. */
+static int CamCut(void)
+{
+    const Pose *a = &g_shot[0].pose, *b = &g_shot[1].pose;
+    int i;
+    if (g_shot[1].step != g_step || g_shot[0].step != g_step - 1 || a->view != b->view)
+        return 1;
+    for (i = 0; i < 3; i++)
+        if (llabs((long long)b->pos[i] - a->pos[i]) > CUT_MOVE)
+            return 1;
+    for (i = 0; i < 9; i++)
+        if (abs(b->m[i] - a->m[i]) > CUT_TURN)
+            return 1;
+    return 0;
+}
+
+static int Lerp(int a, int b, int k, int parts)
+{
+    return (int)(a + ((long long)b - a) * k / parts);
+}
+
+/* A rotation k/parts of the way from a to b: each row on the straight line, with the length in between, so that a
+ * turning wheel does not shrink. A quarter turn or more: b. */
+static void MatrixLerp(const short *a, const short *b, short *out, int k, int parts)
+{
+    double t = (double)k / parts, r[3][3];
+    int i, j;
+    for (i = 0; i < 3; i++) {
+        double dot = 0.0, la = 0.0, lb = 0.0, lr = 0.0, scale;
+        for (j = 0; j < 3; j++) {
+            double x = a[i * 3 + j], y = b[i * 3 + j];
+            r[i][j] = x + (y - x) * t;
+            dot += x * y;
+            la += x * x;
+            lb += y * y;
+            lr += r[i][j] * r[i][j];
+        }
+        if (dot <= 0.0 || lr <= 0.0) {
+            memcpy(out, b, 9 * sizeof *out);
+            return;
+        }
+        scale = (sqrt(la) + (sqrt(lb) - sqrt(la)) * t) / sqrt(lr);
+        for (j = 0; j < 3; j++)
+            r[i][j] *= scale;
+    }
+    for (i = 0; i < 9; i++)
+        out[i] = (short)floor(r[i / 3][i % 3] + 0.5);  /* not lrint: the game may have changed the rounding */
+}
+
+static void CamInterpolate(unsigned char *cam, int k, int parts)
+{
+    const Pose *a = &g_shot[0].pose, *b = &g_shot[1].pose;
+    short m[27], made[27];
+    int i;
+    for (i = 0; i < 3; i++)
+        *(int *)(cam + CAM_POS + i * 4) = Lerp(a->pos[i], b->pos[i], k, parts);
+    for (i = 0; i < 6; i++)
+        *(int *)(cam + CAM_BOX + i * 4) = Lerp(a->box[i], b->box[i], k, parts);
+    for (i = 0; i < 27; i += 9)
+        MatrixLerp(a->m + i, b->m + i, m + i, k, parts);
+    memcpy(made, b->m, sizeof made);
+    CamDerive(made);
+    if (!memcmp(made, b->m, sizeof made))
+        CamDerive(m);
+    for (i = 0; i < 27; i++)
+        *CamMatrix(cam, i) = m[i];
+}
+
 /* In place of the first camera's sky call: from here on the scene is built. */
 void __cdecl __attribute__((force_align_arg_pointer)) SteadySky(unsigned char *cam)
 {
-    unsigned long long began = PStart();
-    CamHold(&g_cam[0], (unsigned char *)CAM_FIRST);
-    if (*(volatile int *)CAM_SPLIT)
-        CamHold(&g_cam[1], (unsigned char *)(CAM_FIRST + CAM_NEXT));
-    else
-        g_cam[1].have = 0;
+    unsigned long long began;
+    /* the state for this step's intermediate frames, if they are likely to be wanted */
+    g_planned = g_parts > 1 && InRace() &&
+                g_work + g_cost < (double)g_freq.QuadPart / g_rate;
+    if (g_planned)
+        StateSave();
+    began = PStart();
+    if (g_steadycam) {
+        CamHold(&g_cam[0], (unsigned char *)CAM_FIRST);
+        if (*(volatile int *)CAM_SPLIT)
+            CamHold(&g_cam[1], (unsigned char *)(CAM_FIRST + CAM_NEXT));
+        else
+            g_cam[1].have = 0;
+    }
+    if (g_parts > 1)
+        CamRecord((unsigned char *)CAM_FIRST);
     PEnd(P_CAM, began);
     ((void (__cdecl *)(void *))SKY_DRAW)(cam);
 }
@@ -2824,6 +3079,78 @@ static void CarAdvance(SteadyCarPose *s, const int *now, int n, const short *m)
 
 static int g_steadycars;            /* INI SteadyCars; the draw hooks also serve ExactCars alone */
 
+/* Interpolation: each car's pose as drawn in the last two steps */
+typedef struct {
+    unsigned char *car;
+    unsigned int step[2];           /* 0: the step before, 1: the latest */
+    int nint[2], v[2][CAR_INTS];
+    short m[2][CAR_SHORTS];
+} CarShot;
+static CarShot g_carshot[CAR_SLOTS];
+
+static CarShot *CarShotOf(unsigned char *car)
+{
+    static unsigned int next;
+    CarShot *s;
+    int i;
+    for (i = 0; i < CAR_SLOTS; i++)
+        if (g_carshot[i].car == car)
+            return &g_carshot[i];
+    s = &g_carshot[next++ % CAR_SLOTS];
+    memset(s, 0, sizeof *s);
+    s->car = car;
+    return s;
+}
+
+/* The values in the car now are the ones it is drawn with. */
+static void CarRecord(unsigned char *car, int *const *at, short *const *m, int n)
+{
+    CarShot *s = CarShotOf(car);
+    int i;
+    if (s->step[1] != g_step) {
+        s->step[0] = s->step[1];
+        s->nint[0] = s->nint[1];
+        memcpy(s->v[0], s->v[1], sizeof s->v[0]);
+        memcpy(s->m[0], s->m[1], sizeof s->m[0]);
+    }
+    s->step[1] = g_step;
+    s->nint[1] = n;
+    for (i = 0; i < n; i++)
+        s->v[1][i] = *at[i];
+    for (i = 0; i < CAR_SHORTS; i++)
+        s->m[1][i] = *m[i];
+}
+
+/* A car in an intermediate frame: k/parts of the way between its two drawn poses; one that was not drawn before, or
+ * that jumped, as in the step's own frame. The data is put back afterwards with all the rest (StateSwap). */
+static void CarReplay(unsigned char *cam, unsigned char *car, int k, int parts)
+{
+    CarShot *s = CarShotOf(car);
+    int *at[CAR_INTS], n, i, j, between;
+    short *m[CAR_SHORTS], out[9];
+    n = CarFields(car, at, m);
+    if (s->step[1] == g_step && n == s->nint[1]) {
+        between = s->step[0] == g_step - 1 && s->nint[0] == n;
+        for (i = 0; between && i < 3; i++)
+            between = llabs((long long)s->v[1][i] - s->v[0][i]) <= CUT_MOVE;
+        for (i = 0; i < n; i++) {
+            int a = between ? s->v[0][i] : s->v[1][i], b = s->v[1][i];
+            /* an antenna angle that wrapped round is not passed through the middle */
+            *at[i] = i >= CAR_PLACES && abs(b - a) > 2048 ? b : Lerp(a, b, k, parts);
+        }
+        for (j = 0; j < CAR_SHORTS; j += 9) {
+            MatrixLerp((between ? s->m[0] : s->m[1]) + j, s->m[1] + j, out, k, parts);
+            for (i = 0; i < 9; i++)
+                *m[j + i] = out[i];
+        }
+    }
+    g_cardraw = 1;
+    ((void (__cdecl *)(void *, void *))CAR_DRAW)(cam, car);
+    g_cardraw = 0;
+}
+
+static int g_replay_k, g_replay_parts;
+
 /* In place of the calls that draw a car. */
 void __cdecl __attribute__((force_align_arg_pointer)) SteadyCar(unsigned char *cam, unsigned char *car)
 {
@@ -2831,7 +3158,15 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadyCar(unsigned char *c
     int *at[CAR_INTS], now[CAR_INTS], n, i;
     short *m[CAR_SHORTS], mnow[CAR_SHORTS];
     unsigned long long began;
+    if (g_replay) {
+        CarReplay(cam, car, g_replay_k, g_replay_parts);
+        return;
+    }
     if (!g_steadycars) {                 /* only marks the car's polygons */
+        if (g_parts > 1) {
+            n = CarFields(car, at, m);
+            CarRecord(car, at, m, n);
+        }
         g_cardraw = 1;
         ((void (__cdecl *)(void *, void *))CAR_DRAW)(cam, car);
         g_cardraw = 0;
@@ -2852,6 +3187,8 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadyCar(unsigned char *c
         *m[i] = s->mdrawn[i];
     if (g_diag)
         CarWheelShape(mnow, s->mdrawn, CAR_SHORTS);    /* TEMP diagnostic */
+    if (g_parts > 1)
+        CarRecord(car, at, m, n);
     PEnd(P_CARS, began);
     g_cardraw = 1;
     ((void (__cdecl *)(void *, void *))CAR_DRAW)(cam, car);
@@ -2865,6 +3202,175 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadyCar(unsigned char *c
             *m[i] = mnow[i];
     PEnd(P_CARS, began);
 }
+
+/* Interpolation: the frames (see the top) */
+#define WORLD_DRAW    0x0040DD50u       /* cdecl (camera) */
+#define EFFECTS_DRAW  0x0046B443u       /* cdecl (camera) */
+#define CLEAR_OT      0x00492970u       /* cdecl (list, entries) */
+#define PUT_DRAW_ENV  0x00492D10u       /* cdecl (environment) */
+#define PRESENT_BATCH 0x00406DEDu       /* cdecl (): the renderer draws what the walks queued */
+#define FRAME_WAIT    0x00492C10u       /* cdecl (steps): the limiter */
+
+static int g_narrow2d;              /* the 2D lists are drawn through DrawOTag2D */
+
+static void SwitchBank(int bank)
+{
+    static unsigned int frame[BANKS] = {0, 2}, seq[BANKS];
+    static int now;
+    frame[now] = g_frame;
+    seq[now] = g_seq;
+    now = bank;
+    g_frame = frame[bank];
+    g_seq = seq[bank];
+    g_depth = g_depth_bank[bank];
+    g_view = g_view_bank[bank];
+    g_rec = g_rec_bank[bank];
+    g_added = g_added_bank[bank];
+    g_cell = g_cell_bank[bank];
+}
+
+/* One frame k/parts of the way from the last step's frame to the one just built, into the back buffer. */
+static void RenderBetween(int k, int parts)
+{
+    unsigned int buffer = *(volatile unsigned int *)CUR_BUFFER, other = buffer ^ 1;
+    unsigned char *cdb = (unsigned char *)(UINT_PTR)(CDB_FIRST + buffer * CDB_SIZE);
+    unsigned char *env = (unsigned char *)(UINT_PTR)(OT_FIRST + buffer * OT_SIZE);
+    unsigned char *spare = (unsigned char *)(UINT_PTR)(CDB_FIRST + other * CDB_SIZE);
+    unsigned char *ot = (unsigned char *)(UINT_PTR)(OT_FIRST + other * OT_SIZE);
+    unsigned char *cam = (unsigned char *)CAM_FIRST;
+    void (__cdecl *const put_env)(void *) = (void (__cdecl *)(void *))PUT_DRAW_ENV;
+    unsigned char clear3d = env[ENV_CLEAR], clear2d = cdb[CDB_2D_ENV + ENV_CLEAR];
+    unsigned int depth;
+
+    StateSwap(1);
+    SwitchBank(1);
+    g_frame++;
+    g_replay = 1;
+    g_replay_k = k;
+    g_replay_parts = parts;
+    depth = *(volatile unsigned int *)OT_DEPTH;
+    *(volatile unsigned int *)CUR_BUFFER = other;
+    *(volatile unsigned int *)CUR_CDB = (unsigned int)(UINT_PTR)spare;
+    *(volatile unsigned int *)CAM_OT = (unsigned int)(UINT_PTR)ot;
+    *(unsigned int *)(spare + CDB_NEXT) = (unsigned int)(UINT_PTR)(spare + CDB_PRIMS);
+    ((void (__cdecl *)(void *, unsigned int))CLEAR_OT)(ot + OT_LIST, depth + 2);
+    CamInterpolate(cam, k, parts);
+    ((void (__cdecl *)(void *))SKY_DRAW)(cam);
+    ((void (__cdecl *)(void *))WORLD_DRAW)(cam);
+    ((void (__cdecl *)(void *))EFFECTS_DRAW)(cam);
+    put_env(env);
+    *(volatile int *)BUDGET = 6000;
+    DrawOTag3D(ot + OT_LIST + depth * 4 + 4);
+    g_replay = 0;
+    SwitchBank(0);
+    StateSwap(0);
+
+    /* the step's own 2D list, exactly as its own frame will draw it */
+    put_env(cdb + CDB_2D_ENV);
+    *(volatile int *)BUDGET = 6000;
+    if (g_narrow2d)
+        DrawOTag2D(cdb + CDB_2D_LIST);
+    else
+        ((void (__cdecl *)(void *))DRAW_OTAG)(cdb + CDB_2D_LIST);
+    ((void (__cdecl *)(void))PRESENT_BATCH)();
+    env[ENV_CLEAR] = clear3d;
+    cdb[CDB_2D_ENV + ENV_CLEAR] = clear2d;
+}
+
+/* The buffers where RenderBetween takes them to be, and nothing waiting in the renderer. */
+static int BuffersAsExpected(void)
+{
+    unsigned int buffer = *(volatile unsigned int *)CUR_BUFFER;
+    const unsigned char *b = (const unsigned char *)GetModuleHandleA("r_3dfx2.dll");
+    return b && buffer <= 1 && *(volatile unsigned int *)CUR_CDB == CDB_FIRST + buffer * CDB_SIZE &&
+           *(volatile unsigned int *)CAM_OT == OT_FIRST + buffer * OT_SIZE &&
+           *(volatile unsigned int *)OT_DEPTH <= (OT_SIZE - OT_LIST) / 4 - 2 &&
+           *(const unsigned int *)(b + R3_BATCH_N) == 0 && *(void *volatile *)FLIP_PTR;
+}
+
+/* In place of the race frame's call to the limiter. The step's scene and HUD are built, the last step's frame is in
+ * the back buffer; after the return the game shows the back buffer and draws the step's frame. */
+void __cdecl __attribute__((force_align_arg_pointer)) FrameWait(unsigned int arg)
+{
+    static int logged = -1, lines;
+    LARGE_INTEGER entered, now, after;
+    LONGLONG step = g_freq.QuadPart / g_rate;
+    int count = 0, k, state;
+
+    QueryPerformanceCounter(&entered);
+    g_work = g_left ? (double)(entered.QuadPart - g_left) : 0.0;
+    if (g_work > 4.0 * step) {            /* back from the menus or a load: no poses carry over */
+        g_work = 0.0;
+        g_step += 2;
+    }
+    ((void (__cdecl *)(unsigned int))FRAME_WAIT)(arg);
+
+    state = *(volatile int *)GAME_STATE * 2 + InRace();
+    if (state != logged && lines < 60) {
+        lines++;
+        logged = state;
+        Log("Interpolation: game state %d, %s", state / 2, state & 1 ? "interpolating" : "frames at the step rate");
+    }
+    {   /* TEMP diagnostic: why no intermediate frame (every 60th call, 200 lines) */
+        static int calls, dl;
+        if (++calls % 60 == 0 && dl < 200) {
+            dl++;
+            const unsigned char *rb = (const unsigned char *)GetModuleHandleA("r_3dfx2.dll");
+            unsigned int bf = *(volatile unsigned int *)CUR_BUFFER;
+            Log("TEMP buf %u cdb %08X want %08X ot %08X want %08X depth %u max %u batch %u flip %p",
+                bf, *(volatile unsigned int *)CUR_CDB, CDB_FIRST + bf * CDB_SIZE, *(volatile unsigned int *)CAM_OT,
+                OT_FIRST + bf * OT_SIZE, *(volatile unsigned int *)OT_DEPTH, (OT_SIZE - OT_LIST) / 4 - 2,
+                rb ? *(const unsigned int *)(rb + R3_BATCH_N) : 99999u, *(void *volatile *)FLIP_PTR);
+            Log("TEMP interp planned %d steps %d inrace %d cut %d buffers %d work %.2f cost %.2f step %.2f",
+                g_planned, g_steps, InRace(), CamCut(), BuffersAsExpected(), g_work * 1000.0 / g_freq.QuadPart,
+                g_cost * 1000.0 / g_freq.QuadPart, (double)step * 1000.0 / g_freq.QuadPart);
+        }
+    }
+    if (g_planned && g_steps == 1 && InRace() && !CamCut() && BuffersAsExpected()) {
+        QueryPerformanceCounter(&now);
+        for (count = g_parts - 1; count > 0 && g_work + count * g_cost >= (double)step; count--)
+            ;
+        if (count && now.QuadPart - g_due >= step / (count + 1))
+            count = 0;                   /* late already */
+    }
+    if (count) {
+        void (__cdecl *const flip)(void) = *(void (__cdecl **)(void))FLIP_PTR;
+        unsigned long long began = PStart(), waited;
+        flip();                          /* the last step's frame, when it would have been shown */
+        for (k = 1; k <= count; k++) {
+            double took;
+            QueryPerformanceCounter(&now);
+            RenderBetween(k, count + 1);
+            QueryPerformanceCounter(&after);
+            took = (double)(after.QuadPart - now.QuadPart);
+            if (took > (double)step)     /* one hitch does not stop interpolation for long */
+                took = (double)step;
+            g_cost = took > g_cost ? took : g_cost + (took - g_cost) / 8.0;     /* up at once, down slowly */
+            PCount(C_INTER);
+            waited = PStart();
+            WaitUntil(g_due + k * step / (count + 1));
+            PEnd(P_WAIT, waited);
+            if (k < count)
+                flip();                  /* the game shows the last one */
+        }
+        PEnd(P_INTER, began);
+    } else
+        g_cost *= 0.99;                  /* a slow spell passes: try again */
+    g_step++;
+    g_planned = 0;
+    QueryPerformanceCounter(&now);
+    g_left = now.QuadPart;
+}
+
+/* The sounds the world drawing starts and stops (from the cars' positions): not again in intermediate frames. */
+#define QUIET(name, target) \
+    void name(void); \
+    __asm__(".text\n\t.globl _" #name "\n_" #name ":\n\tcmpl $0, _g_replay\n\tjne 1f\n" \
+            "\tpushl $" #target "\n\tret\n1:\n\txorl %eax, %eax\n\tret\n");
+QUIET(Sound1, 0x45CECD)
+QUIET(Sound2, 0x45CF25)
+QUIET(Sound3, 0x45D2FA)
+QUIET(Sound4, 0x45D505)
 
 /* The patches are collected while the code is checked, and written only if everything was found. */
 typedef struct { unsigned int at; unsigned char len, bytes[20]; } Patch;
@@ -3469,6 +3975,41 @@ static int PatchBothHalves(void)
     return 1;
 }
 
+/* All the hooks of the interpolation, or none. */
+static int PatchInterpolation(void)
+{
+    static const struct { unsigned int at, target; void (*to)(void); } sound[9] = {
+        {0x40F81D, 0x45CECD, Sound1}, {0x40F93F, 0x45CECD, Sound1}, {0x40FA4E, 0x45CECD, Sound1},
+        {0x40FA11, 0x45CF25, Sound2}, {0x40FACC, 0x45CF25, Sound2}, {0x40FBD2, 0x45CF25, Sound2},
+        {0x40F8A0, 0x45D2FA, Sound3}, {0x40F923, 0x45D505, Sound4}, {0x40FB4F, 0x45D505, Sound4}};
+    static const unsigned int wait[3] = {0x40B5F9, 0x40B615, 0x40B624};
+    static const struct { unsigned int at, target; } check[] = {
+        {0x40A6F1, WORLD_DRAW}, {0x40A722, EFFECTS_DRAW}, {0x409F33, CLEAR_OT}, {0x40B6CE, PUT_DRAW_ENV},
+        {0x40B771, PRESENT_BATCH}, {0x47F560, 0x480350},
+        {0x492C15, 0x404760}};
+    unsigned int i;
+    for (i = 0; i < 9; i++)
+        if (!Calls(sound[i].at, sound[i].target))
+            return 0;
+    for (i = 0; i < 3; i++)
+        if (!Calls(wait[i], FRAME_WAIT))
+            return 0;
+    for (i = 0; i < sizeof check / sizeof *check; i++)
+        if (!Calls(check[i].at, check[i].target))
+            return 0;
+    g_before = VirtualAlloc(NULL, 2 * STATE_MAX, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!g_before)
+        return 0;
+    g_after = g_before + STATE_MAX;
+    for (i = 0; i < 9; i++)
+        if (!HookCall(sound[i].at, sound[i].target, (const void *)sound[i].to))
+            return 0;                    /* the hooked ones pass through outside intermediate frames */
+    for (i = 0; i < 3; i++)
+        if (!HookCall(wait[i], FRAME_WAIT, (const void *)FrameWait))
+            return 0;                    /* g_parts stays 1: the hooked ones only wait */
+    return 1;
+}
+
 static int Wanted(const char *key)  /* an on/off key, on by default */
 {
     char v[8];
@@ -3556,7 +4097,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         char *s;
-        int wide, limiter, subpixel = 0;
+        int wide, limiter, subpixel = 0, parts, camera, cars = 0;
         DisableThreadLibraryCalls(inst);
         GetModuleFileNameA(inst, g_ini, sizeof g_ini);
         s = strrchr(g_ini, '.'); if (s) strcpy(s, ".ini");
@@ -3622,6 +4163,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
                 "%u patches", SUBPIXEL, g_hx, g_hy, g_znear, g_npatch);
         else
             Log("Subpixel precision: %s not as expected, nothing of it applied", g_bad);
+        g_interp_states = (unsigned int)GetPrivateProfileIntA("BuggyTweaks", "InterpStates", 0, g_ini) & 0xFFFFu;
         g_shrink = GetPrivateProfileIntA("BuggyTweaks", "UVShrink", 8, g_ini);
         if (g_shrink < 0 || g_shrink > 16) g_shrink = 8;
         if (subpixel) {
@@ -3716,15 +4258,25 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         else
             Log("Both halves: ground code not as expected, left as it is");
         g_camlog = GetPrivateProfileIntA("BuggyTweaks", "CamLog2", 0, g_ini) != 0;    /* TEMP diagnostic */
+        {
+            int rate = GetPrivateProfileIntA("BuggyTweaks", "FrameRate", 120, g_ini);
+            rate = rate < 60 ? 60 : rate > 360 ? 360 : rate;
+            parts = rate / g_rate;       /* whole frames per step */
+            if (parts < 1) parts = 1;
+        }
+        g_steadycam = Wanted("SteadyCamera");
+        camera = (g_steadycam || parts > 1) && PatchSteadyCamera();
+        g_steadycam = g_steadycam && camera;
         if (!Wanted("SteadyCamera"))
             Log("Steady camera: off");
-        else if (PatchSteadyCamera())
+        else if (camera)
             Log("Steady camera: the 3D is drawn from the mean of the last two camera poses (drawing only)");
         else
             Log("Steady camera: frame code not as expected, camera left as it is");
         {
             int steady = Wanted("SteadyCars"), exact = Wanted("ExactCars");
-            int hooked = (steady || (exact && g_persp)) && PatchSteadyCars();
+            int hooked = (steady || (exact && g_persp) || parts > 1) && PatchSteadyCars();
+            cars = hooked;
             g_steadycars = steady && hooked;
             g_exactcars = exact && g_persp && hooked;
             if (!steady)
@@ -3741,6 +4293,20 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
                 Log("Exact cars: textured car polygons are drawn at exact screen positions (drawing only)");
             else
                 Log("Exact cars: car drawing calls not as expected, cars stay on whole subpixels");
+        }
+        g_narrow2d = wide == 1 && Calls(0x40B769, (unsigned int)(UINT_PTR)DrawOTag2D);
+        if (parts <= 1)
+            Log("Interpolation: off (FrameRate under twice LogicRate), one frame per step");
+        else if (!limiter || !subpixel || !camera || !cars || (wide == 1 && !g_narrow2d))
+            Log("Interpolation: needs the frame limiter patch, subpixel precision (3dfx renderer) and the camera and "
+                "car hooks; one frame per step");
+        else if (!PatchInterpolation())
+            Log("Interpolation: code not as expected, one frame per step");
+        else {
+            g_parts = parts;
+            Log("Interpolation: %d frames per second in races (%d per step of %d): camera and cars in between, the "
+                "rest of the scene and the HUD as in the step; menus, pause, split screen and cuts at %d",
+                parts * g_rate, parts, g_rate, g_rate);
         }
         if (g_profile)
             Log("TEMP profile: a line per frame over %.1f ms and a summary per second", PROF_SLOW_MS);
