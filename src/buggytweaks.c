@@ -9,13 +9,25 @@
  * 3dfx renderer on a 32-bit desktop. The Glide renderer opens the game windowed (a Voodoo card drew over it), so its
  * DirectDraw setup uses the desktop's depth, and the game refused anything but a 16-bit desktop, which modern
  * systems no longer offer: it showed "Please Select a 16Bit Windows Depth" and its windowed setup failed half way.
- * Two jumps accept the 32-bit desktop (the Glide output, through dgVoodoo2 here, does not depend on it). */
+ * Two jumps accept the 32-bit desktop (the Glide output, through dgVoodoo2 here, does not depend on it).
+ *
+ * Quitting. When the game quits, ExitProcess unloads every DLL; dgVoodoo2's Glide2x.dll then releases its video
+ * output, which under Wine blocks while the loader lock is held, so the game hung with its window on screen. By
+ * then the game has saved and shut down everything of its own, so the mod ends the process at once.
+ *
+ * Wide screens (3D). The game projects like the PlayStation's GTE onto a virtual 320x256 screen with a projection
+ * distance H = 160, the same for x and y; the renderer scales that screen to the chosen resolution, and dgVoodoo2 to
+ * the desktop. On a wider screen the picture is stretched. For Hor+ the 164 places that compute the screen x
+ * (H * view x / z, all "mov eax,[0xAE58E4]; imul eax,[0xAE58BC]") read the mod's own H / k instead, k being the
+ * desktop's shape over 4:3; y keeps H. The camera's culling (half width of the view for the ground tiles, radius of
+ * the cone for objects) widens to match, so nothing vanishes at the new edges. */
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <math.h>
 
-#define VERSION "0.2.0"
+#define VERSION "0.4.0"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -78,6 +90,103 @@ unsigned int __cdecl __attribute__((force_align_arg_pointer)) Timing(void)
     return steps;
 }
 
+#define IAT_MESSAGEBOX  0x00AE64ECu   /* bug.exe's import slot for USER32!MessageBoxA */
+#define IAT_EXITPROCESS 0x00AE6374u   /* bug.exe's import slot for KERNEL32!ExitProcess */
+
+static void WINAPI QuickExit(UINT code)
+{
+    Log("Quit (code %u): process ended without unloading the DLLs", code);
+    TerminateProcess(GetCurrentProcess(), code);
+}
+
+/* TEMP diagnostics: write every message box the game shows to the log (one appears when quitting). */
+static int (WINAPI *g_msgbox)(HWND, LPCSTR, LPCSTR, UINT);
+
+static int WINAPI LoggedMessageBox(HWND w, LPCSTR text, LPCSTR caption, UINT type)
+{
+    Log("Message box: [%s] %s (type %#x)", caption ? caption : "", text ? text : "", type);
+    return g_msgbox(w, text, caption, type);
+}
+
+static int PatchMessageBox(void)
+{
+    void **slot = (void **)IAT_MESSAGEBOX;
+    DWORD old;
+    if (*slot != (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "MessageBoxA") ||
+        !VirtualProtect(slot, 4, PAGE_READWRITE, &old))
+        return 0;
+    g_msgbox = (int (WINAPI *)(HWND, LPCSTR, LPCSTR, UINT))*slot;
+    *slot = (void *)LoggedMessageBox;
+    VirtualProtect(slot, 4, old, &old);
+    return 1;
+}
+
+static int PatchExit(void)
+{
+    void **slot = (void **)IAT_EXITPROCESS;
+    DWORD old;
+    if (*slot != (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "ExitProcess") ||
+        !VirtualProtect(slot, 4, PAGE_READWRITE, &old))
+        return 0;
+    *slot = (void *)QuickExit;
+    VirtualProtect(slot, 4, old, &old);
+    return 1;
+}
+
+#define PROJ_H        0x00AE58E4u   /* projection distance H (loaded from the camera, 160) */
+#define PROJ_SITES    164
+static int g_hx = 160;              /* H for the screen x: H / k */
+static float g_k = 1.0f;
+
+static float ScreenShape(void)      /* desktop width/height over 4:3 */
+{
+    int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+    return w > 0 && h > 0 ? ((float)w / (float)h) / (4.0f / 3.0f) : 1.0f;
+}
+
+static int PatchImm32(unsigned int at, unsigned int expect, unsigned int value)
+{
+    DWORD old;
+    if (*(volatile unsigned int *)at != expect || !VirtualProtect((void *)at, 4, PAGE_EXECUTE_READWRITE, &old))
+        return 0;
+    *(volatile unsigned int *)at = value;
+    VirtualProtect((void *)at, 4, old, &old);
+    return 1;
+}
+
+static int PatchWide(void)
+{
+    static const unsigned char pat[12] = {0xA1, 0xE4, 0x58, 0xAE, 0x00, 0x0F, 0xAF, 0x05, 0xBC, 0x58, 0xAE, 0x00};
+    unsigned char *a = (unsigned char *)0x401000, *end = (unsigned char *)0x4A0000;
+    unsigned int sites[PROJ_SITES], n = 0, i, half, radius;
+    DWORD old;
+    g_k = ScreenShape();
+    if (g_k <= 1.01f)
+        return -1;
+    for (; a + sizeof pat <= end; a++)
+        if (*a == 0xA1 && !memcmp(a, pat, sizeof pat)) {
+            if (n == PROJ_SITES) return 0;
+            sites[n++] = (unsigned int)(UINT_PTR)a;
+        }
+    if (n != PROJ_SITES)
+        return 0;
+    g_hx = (int)(160.0f / g_k + 0.5f);
+    half = (unsigned int)(160.0f * g_k + 0.5f);
+    radius = (unsigned int)(sqrtf((160.0f * g_k) * (160.0f * g_k) + 120.0f * 120.0f) + 0.5f);
+    if (!PatchImm32(0x40C862, 160, half) || !PatchImm32(0x40C91A, 160, half) ||
+        !PatchImm32(0x40C870, 200, radius) || !PatchImm32(0x40C928, 200, radius))
+        return 0;
+    for (i = 0; i < n; i++) {
+        unsigned int *disp = (unsigned int *)(sites[i] + 1);
+        VirtualProtect(disp, 4, PAGE_EXECUTE_READWRITE, &old);
+        *disp = (unsigned int)(UINT_PTR)&g_hx;
+        VirtualProtect(disp, 4, old, &old);
+    }
+    FlushInstructionCache(GetCurrentProcess(), (void *)0x401000, 0x9F000);
+    Log("Wide screen: shape %.3f, x projection H %d (y 160), culling half width %u, radius %u", g_k, g_hx, half, radius);
+    return 1;
+}
+
 static int PatchByte(unsigned int at, unsigned char expect, unsigned char value)
 {
     DWORD old;
@@ -127,6 +236,17 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             Log("3dfx renderer: 32-bit desktop accepted");
         else
             Log("3dfx desktop check not as expected: left as it is");
+        switch (PatchWide()) {
+        case 1: break;
+        case -1: Log("Wide screen: 4:3 or narrower desktop, 3D left as it is"); break;
+        default: Log("Wide screen: projection code not as expected, 3D left as it is");
+        }
+        if (!PatchMessageBox())
+            Log("MessageBoxA import not as expected: message boxes not logged");
+        if (PatchExit())
+            Log("Quit: ends the process at once (no hang on exit)");
+        else
+            Log("ExitProcess import not as expected: quitting left as it is");
     }
     return TRUE;
 }
