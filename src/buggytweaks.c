@@ -115,7 +115,9 @@
  * Steady cars. The cars never settle either: with a steady camera their bodies, wheels and shadows shimmer (the
  * physics round to integers every frame; the wheels are placed from the body's position in whole world units). Each
  * car is drawn (FUN_0043F21B) from the mean of its last two poses, with the same kind of dead zone, and gets the
- * game's values back as soon as it is drawn.
+ * game's values back as soon as it is drawn. Each matrix moves as a whole on its rope, so a wheel turns without
+ * shearing. (In the hub world's second area a car that looks parked creeps on and its wheels turn slowly, as on
+ * PlayStation: that is kept.)
  *
  * Start-up hang. The game creates a worker thread (FUN_00491880, start routine 0x491210) and may suspend it
  * (FUN_00491960, SuspendThread) right after. Under Wine a new thread first runs its start-up code holding the DLL
@@ -131,14 +133,21 @@
  * coplanar ones (decals, shadows) keep the painter's order: it is drawn testing with its depth pulled that much
  * nearer, and an opaque one is drawn once more, depth only, with its true depth. Semi-transparent ones do not write
  * depth. Everything else (sky, effects with unknown points, HUD, menus, images) is drawn as before, without test or
- * write. Needs the perspective correction. */
+ * write. Needs the perspective correction.
+ *
+ * Own depths. Different points are often drawn at one screen point (something hidden behind a wall, thousands of times a
+ * second), and looking a vertex up by where it was drawn could then give it the other point's depth: the polygon turned
+ * affine for a frame (textures flickered), or a near corner of a slanted one took the depth behind it (a smeared
+ * texture and a hole for one frame). The game projects a polygon's vertices and then adds it to its list (FUN_00407EC9),
+ * so the mod notes at that moment how many projections there have been, and each vertex is looked up among the last ones
+ * before it; only a vertex not found there is looked up by its screen point alone. */
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.10.2"
+#define VERSION "0.10.10"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -494,6 +503,120 @@ static int ViewGet(unsigned int key, const View **found)
 
 static int Clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
+/* Own depths (see the top): the projections in order, and where each primitive was added among them. */
+#define REC_SIZE      (1u << 17)          /* projections kept: several frames' */
+#define REC_WINDOW    128u                /* a subdivided polygon's 25 grid points, or a whole one's 4, and more */
+
+typedef struct { View view; unsigned int cell, w; } Record;   /* view.key: the point; cell: as a cell clamps it */
+typedef struct { const unsigned char *prim; unsigned int seq, frame; } Added;
+static Record g_rec[REC_SIZE];
+static unsigned int g_seq;                /* projections recorded so far */
+static Added g_added[65536];
+
+static void RecordPut(unsigned int key, unsigned int cell, unsigned int w, const long long *v, int cx, int cy)
+{
+    Record *r = &g_rec[g_seq++ & (REC_SIZE - 1)];
+    int i;
+    r->view.key = key;
+    r->view.frame = g_frame;
+    for (i = 0; i < 3; i++)
+        r->view.v[i] = (int)v[i];
+    r->view.cx = (short)cx;
+    r->view.cy = (short)cy;
+    r->cell = cell;
+    r->w = w;
+}
+
+static void NoteAdded(const unsigned char *prim)
+{
+    Added *a = &g_added[((UINT_PTR)prim >> 4) & 65535u];
+    a->prim = prim;
+    a->seq = g_seq;
+    a->frame = g_frame;
+}
+
+/* The projection of the vertex drawn at "key" that was made for this primitive: the last one before it was added. */
+static const Record *OwnRecord(const unsigned char *prim, unsigned int key)
+{
+    const Added *a = &g_added[((UINT_PTR)prim >> 4) & 65535u];
+    unsigned int i, seq = a->seq;
+    if (a->prim != prim || g_frame - a->frame > 1 || g_seq - seq > REC_SIZE - REC_WINDOW)
+        return NULL;
+    for (i = 1; i <= REC_WINDOW && i <= seq; i++) {
+        const Record *r = &g_rec[(seq - i) & (REC_SIZE - 1)];
+        if ((r->view.key == key || r->cell == key) && g_frame - r->view.frame <= 1)
+            return r;
+    }
+    return NULL;
+}
+
+/* In place of FUN_00407EC9 (all of it): adds a primitive to a drawing list. */
+unsigned int __cdecl __attribute__((force_align_arg_pointer)) AddPrim(unsigned int *ot, unsigned int *prim,
+                                                                      unsigned int len)
+{
+    unsigned int next = *ot;
+    (void)len;
+    NoteAdded((const unsigned char *)prim);
+    *ot = (unsigned int)(UINT_PTR)prim | 1u;
+    *prim = next;
+    return next;
+}
+
+/* TEMP diagnostic, drawing unchanged: how the textured polygons of the cars are drawn. The points projected while a
+ * car is drawn are noted, so its polygons are known again in the renderer. Needs SteadyCars (its draw hooks). */
+#define CAR_POINTS    16384u
+static struct { unsigned int key, frame; } g_carpt[CAR_POINTS];
+static int g_cardraw;                                   /* a car is being drawn */
+static struct {
+    unsigned int export[4], exact, missed, ambiguous, rebuilt;
+    double spread;                                      /* largest W ratio within one polygon, - 1 */
+    double len_lo, len_hi, skew;                        /* wheel matrices: drawn / game row length; game's skew */
+} g_carlog = {.len_lo = 1e9};
+
+static void CarPointPut(unsigned int key)
+{
+    unsigned int i = (key * 0x9E3779B1u >> 16) & (CAR_POINTS - 1);
+    g_carpt[i].key = key;
+    g_carpt[i].frame = g_frame;
+}
+
+static int CarPoint(unsigned int key)
+{
+    unsigned int i = (key * 0x9E3779B1u >> 16) & (CAR_POINTS - 1);
+    return g_carpt[i].key == key && g_frame - g_carpt[i].frame <= 1;
+}
+
+/* Rows of the wheels' matrices (after the body's 9 entries): the drawn ones against the game's. A length that changes
+ * or rows not at right angles change the wheel's shape itself. */
+static void CarWheelShape(const short *game, const short *drawn, int count)
+{
+    int m, i, j, k;
+    for (m = 9; m + 9 <= count; m += 9) {
+        double len[3];
+        for (i = 0; i < 3; i++) {
+            double g = 0.0, d = 0.0;
+            for (k = 0; k < 3; k++) {
+                g += (double)game[m + i * 3 + k] * game[m + i * 3 + k];
+                d += (double)drawn[m + i * 3 + k] * drawn[m + i * 3 + k];
+            }
+            len[i] = sqrt(g);
+            if (g > 0.0) {
+                double r = sqrt(d / g);
+                if (r < g_carlog.len_lo) g_carlog.len_lo = r;
+                if (r > g_carlog.len_hi) g_carlog.len_hi = r;
+            }
+        }
+        for (i = 0; i < 3; i++) {
+            double dot = 0.0;
+            j = (i + 1) % 3;
+            for (k = 0; k < 3; k++)
+                dot += (double)game[m + i * 3 + k] * game[m + j * 3 + k];
+            if (len[i] > 0.0 && len[j] > 0.0 && fabs(dot) / (len[i] * len[j]) > g_carlog.skew)
+                g_carlog.skew = fabs(dot) / (len[i] * len[j]);
+        }
+    }
+}
+
 /* Fine camera (see the top). The offsets the game rotates are whole units; "exact" is the offset in 1/4096 units. */
 #define GTE_ROTATE    0x00493360u       /* cdecl (in[3], out[3]): out = R * in >> 12, truncated towards zero */
 #define GTE_R         0x00AE5840u       /* its matrix R (4096 = 1), int16 */
@@ -727,9 +850,12 @@ void __cdecl __attribute__((force_align_arg_pointer)) ProjectionEnd(int set)
     }
     if (!g_persp)
         return;
+    if (g_cardraw)
+        CarPointPut(DepthKey(x, y));
     if (h > 0 && zz > 0)
         w = (unsigned int)(((long long)h * W_ONE * FINE) / zz);
     if (!w) w = 1;
+    RecordPut(DepthKey(x, y), DepthKey(cx, cy), w, view, *(volatile int *)CENTRE_X, *(volatile int *)CENTRE_Y);
     DepthPut(DepthKey(x, y), w);
     if (cx != x || cy != y)                              /* subdivided polygons clamp their points again */
         DepthPut(DepthKey(cx, cy), w);
@@ -762,6 +888,7 @@ static double g_zk;                    /* the polygon being clipped: depth W = i
 static unsigned int g_depthed;
 static unsigned char *g_r3;
 static unsigned int g_hits, g_misses, g_ambiguous, g_clipped, g_behind, g_screen, g_resolved;
+static unsigned int g_own, g_shared, g_screenonly;    /* TEMP diagnostic: how vertices got their depth */
 /* Texture inset of whole corrected polygons, in 1/16 texel (INI UVShrink). The renderer moves every u, v one texel
  * towards the polygon's centre so bilinear filtering does not pick up the next image in the texture page; half a
  * texel is what the filter needs, and a whole one squeezes small polygons visibly. */
@@ -1075,10 +1202,12 @@ static void ChooseViews(int n, const View *cand[4][VIEW_CANDS], const int *count
 
 /* The polygon to draw instead of "in", when one of its vertices is not drawn where it belongs; NULL to keep "in".
  * d0, d1: its vertices at the two ends of the quad's diagonal, -1 if it has none.
+ * own: each vertex's own projection, or NULL; those vertices are looked up by screen point.
  * When "in" is kept and its points are known, w gets each vertex's W and *known is set: two points of one screen point
  * are told apart by their polygon, where the depth table can only call them ambiguous (affine for as long as they
  * coincide: the texture flickered). */
-static ClipList *NearPolygon(const ClipList *in, int ox, int oy, int *d0, int *d1, int *w, int *known)
+static ClipList *NearPolygon(const ClipList *in, const Record *const *own, int ox, int oy, int *d0, int *d1, int *w,
+                             int *known)
 {
     static int out[NEAR_MAX + 1][8];                  /* the clipper reads one vertex before an empty list */
     static ClipList list;
@@ -1093,7 +1222,11 @@ static ClipList *NearPolygon(const ClipList *in, int ox, int oy, int *d0, int *d
     for (i = 0; i < n; i++) {
         const int *v = in->v + i * 8;
         key[i] = DepthKey(v[0] - ox, v[1] - oy);
-        count[i] = ViewGet(key[i], cand[i]);
+        if (own[i]) {
+            cand[i][0] = &own[i]->view;
+            count[i] = 1;
+        } else
+            count[i] = ViewGet(key[i], cand[i]);
         if (!count[i])
             return NULL;
     }
@@ -1327,6 +1460,20 @@ static void Premultiply(ClipList *in, const int *w)
         in->v[i * 8 + 2] = w[i];
 }
 
+/* TEMP diagnostic: how often the screen point alone would have given a vertex another depth. */
+static void CountOwn(const Record *own, unsigned int key)
+{
+    int w;
+    if (!own) {
+        g_screenonly++;
+        return;
+    }
+    g_own++;
+    w = DepthGet(key);
+    if (w >= 0 && (unsigned int)abs(w - (int)own->w) > own->w / 64)
+        g_shared++;
+}
+
 /* TEMP diagnostic: which polygons have vertices no projection recorded (one frame's first ones, in the fourth second
  * of 3D). */
 static int g_misslog;
@@ -1353,14 +1500,27 @@ static int NearBranchW(void)
  * and the polygon is clipped to the screen. */
 void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void *out)
 {
+    unsigned int site = (const unsigned char *)__builtin_return_address(0) - 5 - g_r3;
     g_premultiplied = 0;
     g_zk = 0.0;
     if (g_in3d && in->n > 0 && in->n <= 4 && g_ncorr < R3_MAX_POLYS &&
         *(unsigned int *)(g_r3 + R3_BATCH_N) < R3_MAX_POLYS) {
         int ox = *(short *)(g_r3 + R3_OFS_X), oy = *(short *)(g_r3 + R3_OFS_X + 4);
-        int w[4], seen[4], i, d0 = -1, d1 = -1, missed = 0, ambiguous = 0, known = 0;
-        ClipList *poly = g_nearclip ? NearPolygon(in, ox, oy, &d0, &d1, seen, &known) : NULL, *clipped;
+        int w[4] = {0}, seen[4], i, d0 = -1, d1 = -1, missed = 0, ambiguous = 0, known = 0;
+        const Record *own[4] = {0};
+        ClipList *poly, *clipped;
+        int car = 1;                                  /* TEMP diagnostic */
+        for (i = 0; car && i < in->n; i++)
+            car = CarPoint(DepthKey(in->v[i * 8] - ox, in->v[i * 8 + 1] - oy));
+        if (car)
+            g_carlog.export[site == 0x1417 ? 0 : site == 0x195A ? 1 : site == 0x1E54 ? 2 : 3]++;
+        for (i = 0; i < in->n; i++) {
+            own[i] = OwnRecord(g_prim, DepthKey(in->v[i * 8] - ox, in->v[i * 8 + 1] - oy));
+            CountOwn(own[i], DepthKey(in->v[i * 8] - ox, in->v[i * 8 + 1] - oy));
+        }
+        poly = g_nearclip ? NearPolygon(in, own, ox, oy, &d0, &d1, seen, &known) : NULL;
         if (poly) {
+            g_carlog.rebuilt += car;
             if (poly->n) g_clipped++;
             else g_behind++;
         } else {
@@ -1371,16 +1531,32 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
                     if (!w[i]) g_resolved++;
                     w[i] = seen[i];
                 }
+                if (own[i])
+                    w[i] = (int)own[i]->w;
                 if (w[i] < 0) missed |= 1 << i;
                 else if (!w[i]) ambiguous = 1;
             }
             if (missed && g_misslog > 0) {
                 g_misslog--;
-                LogMissed(in, ox, oy, missed, (const unsigned char *)__builtin_return_address(0) - 5 - g_r3);
+                LogMissed(in, ox, oy, missed, site);
             }
             if (missed) g_misses++;
             else if (ambiguous) g_ambiguous++;
             else g_hits++;
+            if (car) {                                /* TEMP diagnostic */
+                if (missed) g_carlog.missed++;
+                else if (ambiguous) g_carlog.ambiguous++;
+                else {
+                    int lo = w[0], hi = w[0];
+                    for (i = 1; i < in->n; i++) {
+                        if (w[i] < lo) lo = w[i];
+                        if (w[i] > hi) hi = w[i];
+                    }
+                    g_carlog.exact++;
+                    if ((double)hi / lo - 1.0 > g_carlog.spread)
+                        g_carlog.spread = (double)hi / lo - 1.0;
+                }
+            }
             if (missed || ambiguous)                  /* affine: one W */
                 for (i = 0; i < in->n; i++)
                     w[i] = W_ONE;
@@ -1457,7 +1633,10 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClipPlain(ClipList *in,
         int wnear = NearBranchW(), i;
         for (i = 0; i < in->n; i++) {
             int *v = in->v + i * 8;
-            int w = DepthGet(DepthKey(v[0] - ox, v[1] - oy));
+            unsigned int key = DepthKey(v[0] - ox, v[1] - oy);
+            const Record *own = OwnRecord(g_prim, key);
+            int w = own ? (int)own->w : DepthGet(key);
+            CountOwn(own, key);
             if (w <= 0 || w >= wnear)
                 break;
             v[2] = w;
@@ -1467,6 +1646,9 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClipPlain(ClipList *in,
     }
     ((void (__cdecl *)(ClipList *, void *))(g_r3 + R3_CLIP_Y))(in, out);
 }
+
+void PreClipPlainEntry(void);
+__asm__(".text\n\t.globl _PreClipPlainEntry\n_PreClipPlainEntry:\n\tmovl %esi, _g_prim\n\tjmp _PreClipPlain\n");
 
 /* After the x clipper: the depths of the polygon about to be appended to the batch. */
 void __cdecl __attribute__((force_align_arg_pointer)) PostClip(void *in, ClipList *out)
@@ -1628,7 +1810,7 @@ static int HookDepth(unsigned char *b)
         if (!HookCall(base + clipx[i], base + R3_CLIP_X, (const void *)PostClip))
             return 0;
     for (i = 0; i < 6; i++)
-        if (!HookCall(base + clipy[i], base + R3_CLIP_Y, (const void *)PreClipPlain))
+        if (!HookCall(base + clipy[i], base + R3_CLIP_Y, (const void *)PreClipPlainEntry))
             return 0;
     return PatchCall(line, (const void *)DepthLine, 6) && PatchCall(poly, (const void *)DepthPolygon, 6);
 }
@@ -1713,13 +1895,36 @@ static int HookRenderer(unsigned char *b)
     return 1;
 }
 
-/* For the first 10 seconds of 3D, one line per second. */
+/* TEMP diagnostic: one line per second while cars are drawn, for the first 120. */
+static void LogCars(void)
+{
+    static DWORD since;
+    static int lines;
+    DWORD now = GetTickCount();
+    if (lines >= 120 || !(g_carlog.exact + g_carlog.missed + g_carlog.ambiguous + g_carlog.rebuilt))
+        return;
+    if (!since)
+        since = now;
+    else if (now - since >= 1000) {
+        lines++;
+        since = now;
+        Log("TEMP car polygons, second %d: GT3 %u, GT4 %u, FT3 %u, FT4 %u: %u exact, %u missed, %u ambiguous, "
+            "%u near-clipped; W differs within one polygon by up to %.1f%%; wheel matrices drawn/game length "
+            "%.4f..%.4f, game skew %.4f", lines, g_carlog.export[0], g_carlog.export[1], g_carlog.export[2],
+            g_carlog.export[3], g_carlog.exact, g_carlog.missed, g_carlog.ambiguous, g_carlog.rebuilt,
+            g_carlog.spread * 100.0, g_carlog.len_lo, g_carlog.len_hi, g_carlog.skew);
+        memset(&g_carlog, 0, sizeof g_carlog);
+        g_carlog.len_lo = 1e9;
+    }
+}
+
+/* For the first 120 seconds of 3D, one line per second. */
 static void LogPerspective(void)
 {
     static DWORD since;
     static int lines;
     DWORD now = GetTickCount();
-    if (lines >= 10 || (!since && !(g_hits + g_misses + g_ambiguous + g_clipped + g_behind)))
+    if (lines >= 120 || (!since && !(g_hits + g_misses + g_ambiguous + g_clipped + g_behind)))
         return;
     if (!since)
         since = now;
@@ -1728,8 +1933,11 @@ static void LogPerspective(void)
         since = now;
         Log("Perspective correction, second %d: %u polygons corrected, %u missed, %u ambiguous, %u cells, "
             "%u near-clipped, %u behind the near plane, %u screen-clipped, %u shared screen points told apart, "
-            "%u with depth", lines,
-            g_hits, g_misses, g_ambiguous, g_ncells, g_clipped, g_behind, g_screen, g_resolved, g_depthed);
+            "%u with depth; vertices: %u from their polygon's own projection (%u of them shared their screen point "
+            "with another depth), %u by screen point", lines,
+            g_hits, g_misses, g_ambiguous, g_ncells, g_clipped, g_behind, g_screen, g_resolved, g_depthed,
+            g_own, g_shared, g_screenonly);
+        g_own = g_shared = g_screenonly = 0;
         g_hits = g_misses = g_ambiguous = g_ncells = g_clipped = g_behind = g_screen = g_resolved = g_depthed = 0;
         if (lines == 3)                                  /* TEMP */
             g_misslog = 32;
@@ -1784,6 +1992,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
         g_in3d = g_premultiplied = 0;
         FinishPerspective(b);
         LogPerspective();
+        LogCars();
     }
     for (i = 0; i < 2; i++) {
         *scale[i] = old_scale[i];
@@ -1840,9 +2049,38 @@ static void CamDerive(short *m)
     }
 }
 
+/* TEMP diagnostic (INI CamLog2 = 1): one line per drawn frame of the first camera, what the game's camera moved
+ * since its last frame and what the drawn one moved since the last drawn, to tell camera judder from anything else. */
+#define CAMLOG_LINES  36000         /* ten minutes at 60 */
+static int g_camlog;
+
+static void CamLog(const Pose *game, const Pose *was, const Pose *drawn, const Pose *drew, int cut)
+{
+    static unsigned int lines;
+    static FILE *f;
+    int i;
+    if (lines >= CAMLOG_LINES || (!f && !(f = fopen(g_logpath, "a"))))
+        return;
+    fprintf(f, "TEMP cam %u t %lu cut %d game pos", ++lines, (unsigned long)GetTickCount(), cut);
+    for (i = 0; i < 3; i++)
+        fprintf(f, " %d", game->pos[i] - was->pos[i]);
+    fprintf(f, " m");
+    for (i = 0; i < 9; i++)
+        fprintf(f, " %d", game->m[i] - was->m[i]);
+    fprintf(f, " | drawn pos");
+    for (i = 0; i < 3; i++)
+        fprintf(f, " %d", drawn->pos[i] - drew->pos[i]);
+    fprintf(f, " m");
+    for (i = 0; i < 9; i++)
+        fprintf(f, " %d", drawn->m[i] - drew->m[i]);
+    fputc('\n', f);
+    fflush(f);
+}
+
 static void CamHold(SteadyCam *s, unsigned char *cam)
 {
     Pose now;
+    Pose drew = s->drawn;                /* TEMP, for CamLog */
     const Pose *last = &s->game;
     short made[27];
     int i, cut;
@@ -1880,6 +2118,8 @@ static void CamHold(SteadyCam *s, unsigned char *cam)
         CamDerive(s->drawn.m);
     for (i = 0; i < 27; i++)
         *CamMatrix(cam, i) = s->drawn.m[i];
+    if (g_camlog && s == &g_cam[0] && s->have)
+        CamLog(&now, &s->game, &s->drawn, &drew, cut);
     s->game = now;
     s->have = s->held = 1;
 }
@@ -1930,7 +2170,11 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadyDrawn(void)
  * pose it reads: the body's position (+0x1B0, 3 int32) and matrix (+0x1C8, 9 int16); of each wheel (every 0x110
  * bytes) its position (+0x2F8), matrix (+0x310, steering and spin included) and ground height under it (+0x2B4, for
  * the shadow); of each antenna part (list at +0x6A4) its two bend angles (+0x3C, +0x44). All positions 4096 = one
- * world unit. */
+ * world unit.
+ *
+ * The wheels' matrices are made by the car's physics (FUN_004460C5): it turns the spin angle (+0x294, every 0x110)
+ * by the speed over the wheel's radius and writes the matrix from it, the car's own and the steering. The drawing
+ * only reads the matrix, so holding the matrix is what holds the wheel. */
 #define CAR_DRAW      0x0043F21Bu       /* cdecl (camera, car) */
 #define CAR_POS       0x1B0u
 #define CAR_MATRIX    0x1C8u
@@ -1946,7 +2190,6 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadyDrawn(void)
 #define CAR_INTS      (3 + CAR_WHEELS * 4 + PARTS_MAX * 2)
 #define CAR_SHORTS    (9 * (1 + CAR_WHEELS))     /* the body's matrix, then the wheels' */
 #define CAR_HOLD_TURN (4 * 2)           /* in sums of two (half units), as HOLD_TURN and HOLD_MOVE */
-#define WHEEL_HOLD_TURN (48 * 2)       /* wheels creep round at rest: up to about 0.7 degrees of rope */
 #define CAR_HOLD_MOVE (512 * 2)         /* 1/8 world unit: the physics' rounding at rest */
 #define CAR_SLOTS     32                /* 16 cars in the game's array, and the menu's */
 
@@ -2014,11 +2257,20 @@ static void CarAdvance(SteadyCarPose *s, const int *now, int n, const short *m)
         int spun = cut;                  /* a wheel turning fast: the mean of two such matrices would shrink it */
         for (i = j; !spun && i < j + 9; i++)
             spun = abs(m[i] - s->mgame[i]) > CUT_TURN;
-        for (i = j; i < j + 9; i++) {
-            int sum = m[i] + (spun ? m[i] : s->mgame[i]);
-            s->msum[i] = spun ? sum : (int)Rope(s->msum[i], sum, j ? WHEEL_HOLD_TURN : CAR_HOLD_TURN);
-            s->mdrawn[i] = (short)(s->msum[i] >> 1);
-            s->mgame[i] = m[i];
+        {   /* the whole matrix on one rope: entries moved on their own would shear it (a wheel seemed to bend) */
+            int sum[9], dist = 0, len = CAR_HOLD_TURN;
+            for (i = 0; i < 9; i++) {
+                sum[i] = m[j + i] + (spun ? m[j + i] : s->mgame[j + i]);
+                if (abs(sum[i] - s->msum[j + i]) > dist) dist = abs(sum[i] - s->msum[j + i]);
+            }
+            for (i = 0; i < 9; i++) {
+                if (spun)
+                    s->msum[j + i] = sum[i];
+                else if (dist > len)               /* move every entry by the same share of its way */
+                    s->msum[j + i] += (int)((long long)(sum[i] - s->msum[j + i]) * (dist - len) / dist);
+                s->mdrawn[j + i] = (short)(s->msum[j + i] >> 1);
+                s->mgame[j + i] = m[j + i];
+            }
         }
     }
     s->nint = n;
@@ -2043,7 +2295,10 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadyCar(unsigned char *c
         *at[i] = s->drawn[i];
     for (i = 0; i < CAR_SHORTS; i++)
         *m[i] = s->mdrawn[i];
+    CarWheelShape(mnow, s->mdrawn, CAR_SHORTS);        /* TEMP diagnostic */
+    g_cardraw = 1;
     ((void (__cdecl *)(void *, void *))CAR_DRAW)(cam, car);
+    g_cardraw = 0;
     for (i = 0; i < n; i++)              /* the game's values back, except where the drawing has written since */
         if (*at[i] == s->drawn[i])
             *at[i] = now[i];
@@ -2521,6 +2776,26 @@ static int PatchProjectionEnd(void)
 /* The six subdividers: each is called once, with 13 arguments of which the 12th points to the parent's u, v (read
  * at "reads": "mov eax,[ebp+0x34]; mov eax,[eax]"), and adds its cells with AddPrim. All 16 calls or none. Each call
  * goes through a stub: SubBegin, the subdivider with a copy of the 13 arguments, SubEnd. */
+/* The whole of FUN_00407EC9 jumps to AddPrim (see "Own depths"). */
+static int PatchAddPrim(void)
+{
+    static const unsigned char orig[41] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x04, 0x53, 0x56, 0x57, 0x8B, 0x45, 0x08, 0x8B,
+                                           0x00, 0x89, 0x45, 0xFC, 0x8B, 0x45, 0x0C, 0x83, 0xC8, 0x01, 0x8B, 0x4D, 0x08,
+                                           0x89, 0x01, 0x8B, 0x45, 0xFC, 0x8B, 0x4D, 0x0C, 0x89, 0x01, 0x5F, 0x5E, 0x5B,
+                                           0xC9, 0xC3};
+    unsigned char code[5] = {0xE9};
+    int rel = (int)((UINT_PTR)AddPrim - (ADD_PRIM + 5));
+    DWORD old;
+    if (memcmp((const void *)ADD_PRIM, orig, sizeof orig) ||
+        !VirtualProtect((void *)ADD_PRIM, 5, PAGE_EXECUTE_READWRITE, &old))
+        return 0;
+    memcpy(code + 1, &rel, 4);
+    memcpy((void *)ADD_PRIM, code, 5);
+    VirtualProtect((void *)ADD_PRIM, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), (void *)ADD_PRIM, 5);
+    return 1;
+}
+
 static int PatchCells(void)
 {
     static const struct { unsigned int call, target, reads; } sub[6] = {
@@ -2732,8 +3007,10 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         QueryPerformanceFrequency(&g_freq);
         timeBeginPeriod(1);
         ReadIni();
-        limiter = PatchLimiter();
-        if (limiter)
+        limiter = GetPrivateProfileIntA("BuggyTweaks", "OriginalSpeed", 0, g_ini) ? 0 : PatchLimiter();   /* TEMP test */
+        if (!limiter && GetPrivateProfileIntA("BuggyTweaks", "OriginalSpeed", 0, g_ini))
+            Log("TEMP test: the game's own frame limiter (original speed)");
+        else if (limiter)
             Log("Game speed: %d logic steps per second, one frame per step", g_rate);
         else
             Log("Frame limiter not as expected (another version of bug.exe?): game speed left as it is");
@@ -2822,6 +3099,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
                     PROJ_SITES);
             else
                 Log("Fine camera: code not as expected, the camera's fraction stays dropped");
+            if (g_persp)
+                Log(PatchAddPrim() ? "Own depths: each vertex is looked up among its own polygon's projections"
+                                   : "Own depths: the list function not as expected, vertices are found by screen point");
             g_depthbuf = Wanted("DepthBuffer");
             if (!g_depthbuf)
                 Log("Depth buffer: off");
@@ -2872,6 +3152,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             Log("Both halves: whole ground quads are drawn entirely, as the split ones");
         else
             Log("Both halves: ground code not as expected, left as it is");
+        g_camlog = GetPrivateProfileIntA("BuggyTweaks", "CamLog2", 0, g_ini) != 0;    /* TEMP diagnostic */
         if (!Wanted("SteadyCamera"))
             Log("Steady camera: off");
         else if (PatchSteadyCamera())
