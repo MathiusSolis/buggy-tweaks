@@ -82,6 +82,14 @@
  * polygons' (-0x400..0x400; at -160..480 x -160..416 they bent the edges of large near cells). The game's integer
  * coordinates, grid and tests are unchanged.
  *
+ * Planar subdivision. A polygon left whole is drawn as two triangles (the renderer's fan splits it from the parent's
+ * point 0 to 24, or from 4 to 20 for subdividers 2 and 5, whose callers order the vertices so), but subdividers 0
+ * and 3 fill their grid bilinearly: a polygon that is not flat changed shape when the game started or stopped
+ * splitting it, so slopes moved as the car came closer. For drawing only, the grid points and their u, v now lie on
+ * the whole polygon's two triangles (the heights the game gives the inner points come from the four corners only, so
+ * no detail is lost). Subdividers 0 and 3 also split the cells along the parent's diagonal the other way, which would
+ * fold them off those triangles: their vertices are turned by one.
+ *
  * Steady cars. The cars never settle either: with a steady camera their bodies, wheels and shadows shimmer (the
  * physics round to integers every frame; the wheels are placed from the body's position in whole world units). Each
  * car is drawn (FUN_0043F21B) from the mean of its last two poses, with the same kind of dead zone, and gets the
@@ -98,7 +106,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.9.1"
+#define VERSION "0.9.3"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -508,6 +516,7 @@ __asm__(".text\n\t.globl _FineRotateEntry\n_FineRotateEntry:\n\tpushl (%esp)\n\t
 typedef struct {
     int on;                         /* a subdivider is running */
     int split;                      /* how it fills the grid: 0 bilinear, 1 diagonal 0-24, 2 diagonal 4-20 */
+    int draw;                       /* how the drawn points are made: as the whole polygon is split (planar) */
     const short *grid;
     int corner[4][3];               /* the parent's vertices, in grid order: points 0, 4, 20, 24 */
     int uv[4][2];                   /* and their u, v, inset, in 1/16 texel */
@@ -516,6 +525,7 @@ typedef struct {
 } Subdivision;
 static Subdivision g_sub;
 static int g_finesub;               /* INI FineSubdivision */
+static int g_planar;                /* INI PlanarSubdivision */
 /* the screen clamps of a subdivided polygon's points, as QueueLocalClamps leaves them */
 static int g_cell_lo = -160 * SUBPIXEL, g_cell_hi_x = 480 * SUBPIXEL, g_cell_hi_y = 416 * SUBPIXEL;
 
@@ -531,7 +541,8 @@ static int Interpolate(int split, int k, int v0, int v4, int v20, int v24)
     return (4 - r) * ((4 - c) * v0 + c * v4) + r * ((4 - c) * v20 + c * v24);
 }
 
-/* The exact position (1/16 units) of the model vertex p; returns its grid point, or -1. */
+/* The exact position (1/16 units) of the model vertex p, on the surface it is drawn on; returns its grid point, or
+ * -1. The game's split tells whether p is that grid point. */
 static int SubPoint(const int p[3], int exact[3])
 {
     static const unsigned char point[4] = {0, 4, 20, 24};
@@ -554,7 +565,9 @@ static int SubPoint(const int p[3], int exact[3])
             if (abs(e[i] - p[i] * 16) > GRID_OFF * 16)
                 return -1;
         }
-        memcpy(exact, e, sizeof e);
+        for (i = 0; i < 3; i++)
+            exact[i] = Interpolate(g_sub.draw, k, g_sub.corner[0][i], g_sub.corner[1][i], g_sub.corner[2][i],
+                                   g_sub.corner[3][i]);
         return k;
     }
     return -1;
@@ -703,7 +716,8 @@ static void CellUV(Cell *c, const unsigned char *prim)
                 int d;
                 if (!(g_sub.drawn >> k & 1) || g_sub.xy[k] != CELL_XY(prim, j))
                     continue;
-                d = (Interpolate(0, k, g_sub.uv[0][a], g_sub.uv[1][a], g_sub.uv[2][a], g_sub.uv[3][a]) + 8) / 16
+                d = (Interpolate(g_planar ? g_sub.draw : 0, k, g_sub.uv[0][a], g_sub.uv[1][a], g_sub.uv[2][a],
+                                 g_sub.uv[3][a]) + 8) / 16
                     - prim[0x0C + j * 0x0C + a] * 16;
                 if (abs(d) < abs(best))
                     best = d;
@@ -713,9 +727,47 @@ static void CellUV(Cell *c, const unsigned char *prim)
         }
 }
 
+/* The grid point of the parent's diagonal 0-24 drawn at xy, or -1. */
+static int DiagonalPoint(unsigned int xy)
+{
+    int k;
+    for (k = 0; k < GRID_POINTS; k += 6)
+        if ((g_sub.drawn >> k & 1) && g_sub.xy[k] == xy)
+            return k;
+    return -1;
+}
+
+/* Planar subdivision: the renderer splits a cell from its vertex 1 to 2. Subdividers 0 and 3 put the cells on the
+ * parent's diagonal with that diagonal from vertex 0 to 3: their vertices are turned by one (colour, x, y, u, v; the
+ * code, CLUT and texture page stay in their places). */
+static void AlignCell(unsigned char *prim)
+{
+    static const unsigned char from[4] = {1, 3, 0, 2};
+    unsigned char old[4][12];
+    int j, a, b;
+    if (!g_sub.on || g_sub.split != 0 || g_sub.draw == 0)
+        return;
+    for (j = 0; j < 4; j++)              /* a vertex collapsed onto another: the game culled one triangle */
+        for (a = j + 1; a < 4; a++)
+            if (CELL_XY(prim, j) == CELL_XY(prim, a))
+                return;
+    a = DiagonalPoint(CELL_XY(prim, 0));
+    b = DiagonalPoint(CELL_XY(prim, 3));
+    if (a < 0 || b < 0 || abs(a - b) != 6)
+        return;
+    memcpy(old, prim + 0x04, sizeof old);
+    for (j = 0; j < 4; j++) {
+        unsigned char *v = prim + 0x04 + j * 0x0C;
+        memcpy(v, old[from[j]], 3);
+        memcpy(v + 4, old[from[j]] + 4, 4);
+        memcpy(v + 8, old[from[j]] + 8, 2);
+    }
+}
+
 /* In place of the subdividers' calls that add a cell to the list. */
 void __cdecl __attribute__((force_align_arg_pointer)) AddCell(void *ot, unsigned char *prim, unsigned int len)
 {
+    AlignCell(prim);
     if (g_cell_parent) {
         Cell *c = CellSlot(prim);
         c->prim = prim;
@@ -786,6 +838,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) SubBegin(int number, unsig
             }
         }
         g_sub.split = number % 3;
+        g_sub.draw = !g_planar ? g_sub.split : number % 3 == 2 ? 2 : 1;
         g_sub.on = 1;
     }
     args[11] = (unsigned int)(UINT_PTR)InsetParent(uv);
@@ -1923,8 +1976,25 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             Log("3dfx renderer: 32-bit desktop accepted");
         else
             Log("3dfx desktop check not as expected: left as it is");
-        wide = PatchWide();
+        {   /* TEMP test (INI SubdivDist, percent of the game's distances, 100 = original, 0 = never subdivide) */
+            static const unsigned int at[6] = {0x4107D4, 0x4113C7, 0x4123C4, 0x41385E, 0x414451, 0x415335};
+            int pct = GetPrivateProfileIntA("BuggyTweaks", "SubdivDist", 100, g_ini), i, ok = 1;
+            for (i = 0; i < 6; i++)
+                ok &= *(unsigned char *)(UINT_PTR)at[i] == 0x81 && (*(int *)(UINT_PTR)(at[i] + 3) == (i < 3 ? 0x86 : 0x300));
+            if (pct != 100 && ok) {
+                for (i = 0; i < 6; i++) {
+                    DWORD old;
+                    int *imm = (int *)(UINT_PTR)(at[i] + 3);
+                    VirtualProtect(imm, 4, PAGE_EXECUTE_READWRITE, &old);
+                    *imm = pct <= 0 ? -1 : (i < 3 ? 0x86 : 0x300) * pct / 100;
+                    VirtualProtect(imm, 4, old, &old);
+                }
+                Log("TEMP subdivision distances at %d%%", pct);
+            }
+        }
+        wide = Wanted("WideScreen") ? PatchWide() : -2;   /* TEMP test key: off = the 4:3 picture, stretched */
         g_finesub = Wanted("FineSubdivision");
+        g_planar = Wanted("PlanarSubdivision");
         switch (wide) {
         case 1:
             if (HookCall(0x40B769, DRAW_OTAG, (const void *)DrawOTag2D) + HookCall(0x47C300, DRAW_OTAG, (const void *)DrawOTag2D) +
@@ -1934,6 +2004,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
                 Log("Wide screen: 2D list calls not as expected, HUD and menus stay stretched");
             break;
         case -1: Log("Wide screen: 4:3 or narrower desktop, 3D left as it is"); break;
+        case -2: Log("Wide screen: off (INI), 3D and HUD left as they are"); break;
         default: Log("Wide screen: projection code not as expected, 3D left as it is");
         }
         if (!Wanted("Subpixel"))
@@ -2004,6 +2075,12 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
                 Log("Fine subdivision: rotations with their fraction (%d projections), %s, cell clamps -0x400..0x400",
                     PROJ_SITES, !g_cells ? "grid points as the game makes them (subdividers not as expected)" :
                     g_persp ? "exact grid points and cell u, v (inset as whole polygons)" : "exact grid points");
+            if (!g_planar)
+                Log("Planar subdivision: off");
+            else if (!g_finesub || !g_cells)
+                Log("Planar subdivision: needs fine subdivision and its subdivider hooks, shapes as the game makes them");
+            else
+                Log("Planar subdivision: grid points%s on the whole polygon's two triangles", g_persp ? " and u, v" : "");
         }
         if (!Wanted("SteadyCamera"))
             Log("Steady camera: off");
