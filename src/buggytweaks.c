@@ -121,7 +121,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.9.6"
+#define VERSION "0.9.7"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -739,7 +739,7 @@ static Corrected g_corr[R3_MAX_POLYS];
 static unsigned int g_ncorr;
 static int g_in3d, g_premultiplied;    /* the polygon being clipped holds u * W, v * W, already inset */
 static unsigned char *g_r3;
-static unsigned int g_hits, g_misses, g_ambiguous, g_clipped, g_behind, g_screen;
+static unsigned int g_hits, g_misses, g_ambiguous, g_clipped, g_behind, g_screen, g_resolved;
 /* Texture inset of whole corrected polygons, in 1/16 texel (INI UVShrink). The renderer moves every u, v one texel
  * towards the polygon's centre so bilinear filtering does not pick up the next image in the texture page; half a
  * texel is what the filter needs, and a whole one squeezes small polygons visibly. */
@@ -1001,8 +1001,11 @@ static void ChooseViews(int n, const View *cand[4][VIEW_CANDS], const int *count
 }
 
 /* The polygon to draw instead of "in", when one of its vertices is not drawn where it belongs; NULL to keep "in".
- * d0, d1: its vertices at the two ends of the quad's diagonal, -1 if it has none. */
-static ClipList *NearPolygon(const ClipList *in, int ox, int oy, int *d0, int *d1)
+ * d0, d1: its vertices at the two ends of the quad's diagonal, -1 if it has none.
+ * When "in" is kept and its points are known, w gets each vertex's W and *known is set: two points of one screen point
+ * are told apart by their polygon, where the depth table can only call them ambiguous (affine for as long as they
+ * coincide: the texture flickered). */
+static ClipList *NearPolygon(const ClipList *in, int ox, int oy, int *d0, int *d1, int *w, int *known)
 {
     static int out[NEAR_MAX + 1][8];                  /* the clipper reads one vertex before an empty list */
     static ClipList list;
@@ -1033,8 +1036,14 @@ static ClipList *NearPolygon(const ClipList *in, int ox, int oy, int *d0, int *d
             abs(view[i]->cy + (int)(g_hy * p[i].p[1] / p[i].p[2]) - (v[1] - oy)) > 1)
             rebuild = 1;
     }
-    if (!rebuild)
+    if (!rebuild) {
+        for (i = 0; i < n; i++) {
+            w[i] = (int)((long long)*(volatile int *)PROJ_H * W_ONE * FINE / view[i]->v[2]);
+            if (w[i] < 1) w[i] = 1;
+        }
+        *known = 1;
         return NULL;
+    }
 
     /* u, v as a whole polygon's: a cell's exact ones, else inset towards the polygon's centre, both before clipping
      * so that they do not depend on where the plane cuts */
@@ -1153,6 +1162,24 @@ static int DiagonalEdge(const Corner *ring, int n)
     return -1;
 }
 
+/* Twice the area of a convex ring. */
+static double Area(const Corner *ring, int n)
+{
+    double sum = 0.0;
+    int i;
+    for (i = 1; i + 1 < n; i++)
+        sum += (ring[i].c[0] - ring[0].c[0]) * (ring[i + 1].c[1] - ring[0].c[1]) -
+               (ring[i].c[1] - ring[0].c[1]) * (ring[i + 1].c[0] - ring[0].c[0]);
+    return fabs(sum);
+}
+
+/* Which side of the diagonal d0-d1 the vertex i is on. */
+static double Side(const ClipList *in, int d0, int d1, int i)
+{
+    const int *a = in->v + d0 * 8, *b = in->v + d1 * 8, *c = in->v + i * 8;
+    return (double)(b[0] - a[0]) * (c[1] - a[1]) - (double)(b[1] - a[1]) * (c[0] - a[0]);
+}
+
 /* The polygon "in" clipped to the screen, its two triangles (on either side of the diagonal d0-d1) kept; NULL to leave
  * it to the renderer (it draws "in" right as it is, or a shape one fan cannot draw). The renderer draws a fan from the
  * first vertex: with an end of the clipped diagonal first, every triangle of the fan lies in one of the two pieces.
@@ -1178,15 +1205,18 @@ static ClipList *ScreenClip(const ClipList *in, int d0, int d1)
         na = ClipPiece(in, d0, d1, 1, a);
         nb = ClipPiece(in, d1, d0, 1, b);
     }
-    if (!na || !nb) {                                 /* one piece on the screen, or none */
-        const Corner *p = na ? a : b;
-        for (j = 0, i = na ? na : nb; j < i; j++)
+    i = DiagonalEdge(a, na);
+    k = DiagonalEdge(b, nb);
+    if (!na || !nb || i < 0 || k < 0) {
+        /* One piece on the screen, or none. Two without the diagonal between them are apart if the quad is concave
+         * (left to the renderer), or lie on each other (folded, or vertex 1 on 3): then the larger one, as the
+         * renderer's clipping of such a ring left holes. */
+        if (na && nb && Side(in, d0, d1, (d0 + 1) % in->n) * Side(in, d0, d1, (d1 + 1) % in->n) < 0)
+            return NULL;
+        const Corner *p = !nb || (na && Area(a, na) >= Area(b, nb)) ? a : b;
+        for (j = 0, i = p == a ? na : nb; j < i; j++)
             ring[m++] = p[j];
     } else {
-        i = DiagonalEdge(a, na);
-        k = DiagonalEdge(b, nb);
-        if (i < 0 || k < 0)
-            return NULL;
         for (j = 0; j < na; j++)                      /* from one end of the diagonal round to the other */
             ring[m++] = a[(i + 1 + j) % na];
         for (j = 0; j < nb - 2; j++)                  /* and back through the other piece */
@@ -1223,6 +1253,22 @@ static void Premultiply(ClipList *in, const int *w)
         in->v[i * 8 + 2] = w[i];
 }
 
+/* TEMP diagnostic: which polygons have vertices no projection recorded (one frame's first ones, in the fourth second
+ * of 3D). */
+static int g_misslog;
+
+static void LogMissed(const ClipList *in, int ox, int oy, int missed, int site)
+{
+    char text[200];
+    int i, at = 0;
+    for (i = 0; i < in->n; i++) {
+        const int *v = in->v + i * 8;
+        at += snprintf(text + at, sizeof text - at, " (%d,%d uv %d,%d%s)", v[0] - ox, v[1] - oy, v[3], v[4],
+                       missed >> i & 1 ? " ?" : "");
+    }
+    Log("Missed: call %#x, primitive code %#x:%s", site, g_prim ? g_prim[7] : 0, text);
+}
+
 /* Before the renderer clips a textured polygon: u and v become u * W, v * W (one W for all if a vertex has no depth),
  * and the polygon is clipped to the screen. */
 void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void *out)
@@ -1231,8 +1277,8 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
     if (g_in3d && in->n > 0 && in->n <= 4 && g_ncorr < R3_MAX_POLYS &&
         *(unsigned int *)(g_r3 + R3_BATCH_N) < R3_MAX_POLYS) {
         int ox = *(short *)(g_r3 + R3_OFS_X), oy = *(short *)(g_r3 + R3_OFS_X + 4);
-        int w[4], i, d0 = -1, d1 = -1, missed = 0, ambiguous = 0;
-        ClipList *poly = g_nearclip ? NearPolygon(in, ox, oy, &d0, &d1) : NULL, *clipped;
+        int w[4], seen[4], i, d0 = -1, d1 = -1, missed = 0, ambiguous = 0, known = 0;
+        ClipList *poly = g_nearclip ? NearPolygon(in, ox, oy, &d0, &d1, seen, &known) : NULL, *clipped;
         if (poly) {
             if (poly->n) g_clipped++;
             else g_behind++;
@@ -1240,8 +1286,16 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
             for (i = 0; i < in->n; i++) {
                 int *v = in->v + i * 8;
                 w[i] = DepthGet(DepthKey(v[0] - ox, v[1] - oy));
-                if (w[i] < 0) missed = 1;
+                if (known) {                          /* the depth of this polygon's own point */
+                    if (!w[i]) g_resolved++;
+                    w[i] = seen[i];
+                }
+                if (w[i] < 0) missed |= 1 << i;
                 else if (!w[i]) ambiguous = 1;
+            }
+            if (missed && g_misslog > 0) {
+                g_misslog--;
+                LogMissed(in, ox, oy, missed, (const unsigned char *)__builtin_return_address(0) - 5 - g_r3);
             }
             if (missed) g_misses++;
             else if (ambiguous) g_ambiguous++;
@@ -1363,9 +1417,11 @@ static void LogPerspective(void)
         lines++;
         since = now;
         Log("Perspective correction, second %d: %u polygons corrected, %u missed, %u ambiguous, %u cells, "
-            "%u near-clipped, %u behind the near plane, %u screen-clipped", lines, g_hits, g_misses, g_ambiguous,
-            g_ncells, g_clipped, g_behind, g_screen);
-        g_hits = g_misses = g_ambiguous = g_ncells = g_clipped = g_behind = g_screen = 0;
+            "%u near-clipped, %u behind the near plane, %u screen-clipped, %u shared screen points told apart", lines,
+            g_hits, g_misses, g_ambiguous, g_ncells, g_clipped, g_behind, g_screen, g_resolved);
+        g_hits = g_misses = g_ambiguous = g_ncells = g_clipped = g_behind = g_screen = g_resolved = 0;
+        if (lines == 3)                                  /* TEMP */
+            g_misslog = 32;
     }
 }
 
@@ -1851,7 +1907,11 @@ static void QueueClamps(void)
 }
 
 /* Off-screen rejects on the three vertices: ">= 320+70 / 256+70" (imm32) and "<= -70" (imm8, which -70 * S does
- * not fit: the compare moves into a thunk; ret keeps the flags). */
+ * not fit: the compare moves into a thunk; ret keeps the flags). The fourth vertex of a quad is projected only after
+ * them, so a quad with nothing but that corner on the screen was dropped: a hole, mostly in the ground at the bottom
+ * edge, where perspective puts the other three far below. The margin of 70 units is now REJECT_MARGIN (still inside
+ * the +-0x400 clamp, so a polygon far off the screen is still rejected); the renderer clips what is left over. */
+#define REJECT_MARGIN 512
 static void QueueRejects(unsigned char **mem)
 {
     static const unsigned int var[2][3] = {{0x00AE58F8u, 0x00AE58FCu, 0x00AE58F0u},
@@ -1861,14 +1921,14 @@ static void QueueRejects(unsigned char **mem)
     int axis, v;
     for (axis = 0; axis < 2; axis++)
         for (v = 0; v < 3; v++) {
-            int edge = axis ? 256 + 70 : 320 + 70;
+            int size = axis ? 256 : 320, edge = size + 70;
             Absolute(pat, 0x81, 0x3D, var[axis][v], edge);
             n = Find("far edge reject", pat, 10, -1, 39, at);
             for (i = 0; i < n; i++)
-                Queue32(at[i] + 6, (unsigned int)(edge * SUBPIXEL));
+                Queue32(at[i] + 6, (unsigned int)((size + REJECT_MARGIN) * SUBPIXEL));
 
             thunk = p;
-            Absolute(p, 0x81, 0x3D, var[axis][v], -70 * SUBPIXEL);
+            Absolute(p, 0x81, 0x3D, var[axis][v], -REJECT_MARGIN * SUBPIXEL);
             p[10] = 0xC3;
             p += 11;
             Absolute(pat, 0x83, 0x3D, var[axis][v], 0);
