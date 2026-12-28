@@ -20,14 +20,26 @@
  * the desktop. On a wider screen the picture is stretched. For Hor+ the 164 places that compute the screen x
  * (H * view x / z, all "mov eax,[0xAE58E4]; imul eax,[0xAE58BC]") read the mod's own H / k instead, k being the
  * desktop's shape over 4:3; y keeps H. The camera's culling (half width of the view for the ground tiles, radius of
- * the cone for objects) widens to match, so nothing vanishes at the new edges. */
+ * the cone for objects) widens to match, so nothing vanishes at the new edges.
+ *
+ * Wide screens (2D). The game walks each drawing list with FUN_004929A0, which hands every primitive to the
+ * renderer; the 3dfx renderer (r_3dfx2.dll) turns it into float screen vertices appended to one batch, drawn at the
+ * end of the frame. The lists of the race overlay (HUD, pause menu) and of the front-end menus are walked by their
+ * own calls (0x40B769, 0x47C300, 0x47E2E9): after each, the polygons it added are narrowed towards the screen's
+ * centre by 1/k, back to their 4:3 shape. The 3D lists are not touched; full-width fades keep their width.
+ *
+ * Start-up hang. The game creates a worker thread (FUN_00491880, start routine 0x491210) and may suspend it
+ * (FUN_00491960, SuspendThread) right after. Under Wine a new thread first runs its start-up code holding the DLL
+ * loader lock; suspended there, it kept the lock, and the main thread waited for it forever when it created the
+ * window (about one start in six). The thread now starts in the mod, which notes that its start-up is over, and the
+ * game's SuspendThread waits for that note (at most a second) before suspending it. */
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.4.0"
+#define VERSION "0.6.0"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -187,6 +199,97 @@ static int PatchWide(void)
     return 1;
 }
 
+#define DRAW_OTAG     0x004929A0u
+/* r_3dfx2.dll (relocated: offsets from its base) */
+#define R3_BATCH_N    0xF7C0u       /* number of polygons in the batch */
+#define R3_BATCH      0xF7C4u       /* polygon i: int16 vertex count at +0, float x of vertex j at +4 + j*0x3C */
+#define R3_STRIDE     0x3C4u
+#define R3_VSTRIDE    0x3Cu
+#define R3_SCALE_X    0x59F918u     /* double: Glide width / 320 */
+#define R3_BIAS       786432.0f     /* snap bias the renderer adds to x and y */
+
+static void Narrow2D(unsigned char *b, unsigned int from, unsigned int to)
+{
+    double sx = *(double *)(b + R3_SCALE_X);
+    float c = R3_BIAS + (float)(160.0 * sx), left = R3_BIAS + 1.0f, right = R3_BIAS + (float)(320.0 * sx) - 1.0f;
+    unsigned int i;
+    int j, n;
+    if (to > 4096) to = 4096;
+    for (i = from; i < to; i++) {
+        unsigned char *poly = b + R3_BATCH + i * R3_STRIDE;
+        float lo = 1e30f, hi = -1e30f;
+        n = *(short *)poly;
+        if (n <= 0 || n > 16) continue;
+        for (j = 0; j < n; j++) {
+            float x = *(float *)(poly + 4 + j * R3_VSTRIDE);
+            if (x < lo) lo = x;
+            if (x > hi) hi = x;
+        }
+        if (lo <= left && hi >= right)
+            continue;                                   /* a full-width fade or backdrop */
+        for (j = 0; j < n; j++) {
+            float *x = (float *)(poly + 4 + j * R3_VSTRIDE);
+            *x = c + (*x - c) / g_k;
+        }
+    }
+}
+
+void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag2D(void *ot)
+{
+    unsigned char *b = (unsigned char *)GetModuleHandleA("r_3dfx2.dll");
+    unsigned int n0 = b ? *(unsigned int *)(b + R3_BATCH_N) : 0;
+    ((void (__cdecl *)(void *))DRAW_OTAG)(ot);
+    if (b && g_k > 1.01f)
+        Narrow2D(b, n0, *(unsigned int *)(b + R3_BATCH_N));
+}
+
+static int HookCall(unsigned int site, unsigned int target, const void *to)
+{
+    unsigned char code[5] = {0xE8};
+    int rel = (int)((UINT_PTR)to - (site + 5));
+    DWORD old;
+    if (*(unsigned char *)site != 0xE8 || site + 5 + *(int *)(site + 1) != target ||
+        !VirtualProtect((void *)site, 5, PAGE_EXECUTE_READWRITE, &old))
+        return 0;
+    memcpy(code + 1, &rel, 4);
+    memcpy((void *)site, code, 5);
+    VirtualProtect((void *)site, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), (void *)site, 5);
+    return 1;
+}
+
+#define IAT_SUSPEND   0x00AE6430u   /* bug.exe's import slot for KERNEL32!SuspendThread */
+#define WORKER_PUSH   0x0049189Du   /* imm32 of "push 0x491210" (the worker's start routine) */
+#define WORKER_START  0x00491210u
+static volatile LONG g_worker_running;
+
+unsigned __stdcall __attribute__((force_align_arg_pointer)) WorkerStart(void *arg)
+{
+    InterlockedExchange(&g_worker_running, 1);   /* past Wine's thread start-up: the loader lock is free */
+    return ((unsigned (__stdcall *)(void *))WORKER_START)(arg);
+}
+
+static DWORD WINAPI SafeSuspend(HANDLE thread)
+{
+    int i;
+    for (i = 0; i < 1000 && !g_worker_running; i++)
+        Sleep(1);
+    return SuspendThread(thread);
+}
+
+static int PatchWorker(void)
+{
+    void **slot = (void **)IAT_SUSPEND;
+    DWORD old;
+    if (*slot != (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SuspendThread") ||
+        !PatchImm32(WORKER_PUSH, WORKER_START, (unsigned int)(UINT_PTR)WorkerStart) ||
+        !VirtualProtect(slot, 4, PAGE_READWRITE, &old))
+        return 0;
+    *slot = (void *)SafeSuspend;
+    VirtualProtect(slot, 4, old, &old);
+    return 1;
+}
+
 static int PatchByte(unsigned int at, unsigned char expect, unsigned char value)
 {
     DWORD old;
@@ -237,10 +340,20 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         else
             Log("3dfx desktop check not as expected: left as it is");
         switch (PatchWide()) {
-        case 1: break;
+        case 1:
+            if (HookCall(0x40B769, DRAW_OTAG, (const void *)DrawOTag2D) + HookCall(0x47C300, DRAW_OTAG, (const void *)DrawOTag2D) +
+                HookCall(0x47E2E9, DRAW_OTAG, (const void *)DrawOTag2D) == 3)
+                Log("Wide screen: HUD and menus keep their 4:3 shape (3dfx renderer)");
+            else
+                Log("Wide screen: 2D list calls not as expected, HUD and menus stay stretched");
+            break;
         case -1: Log("Wide screen: 4:3 or narrower desktop, 3D left as it is"); break;
         default: Log("Wide screen: projection code not as expected, 3D left as it is");
         }
+        if (PatchWorker())
+            Log("Start-up: worker thread suspended only after its start-up (no hang)");
+        else
+            Log("Worker thread code not as expected: left as it is");
         if (!PatchMessageBox())
             Log("MessageBoxA import not as expected: message boxes not logged");
         if (PatchExit())
