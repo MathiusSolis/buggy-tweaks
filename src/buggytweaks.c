@@ -59,7 +59,17 @@
  * shimmer of walls and a judder at speed. For drawing only, the camera's position and matrices are the mean of this
  * frame's and the previous one's, and it moves only once that mean is a little away (the camera also sways slowly at
  * rest): from the first scene builder (the sky, 0x40A6C0) to the call after the last one (0x40A8B1), then the game's
- * values are put back. Its smoothing, physics and logic never see the drawn pose.
+ * values are put back. Its smoothing, physics and logic never see the drawn pose. The second and third matrices are
+ * the transpose of the first and that with the y row scaled: they are made from the drawn first one, as the game makes
+ * them (averaged on their own, the scaled row's rounding kept one entry alternating).
+ *
+ * Fine camera. The game moves the world to the camera in whole world units only (the camera's position and the
+ * objects' are 4096 = one unit, and the fraction is dropped before the rotation; the rotated offset is truncated
+ * too): whenever the camera's whole part changed, everything near it jumped by a unit, and slow motion went in
+ * steps. For drawing only, the dropped part is put back where the 3D is projected with subpixel precision: the nine
+ * places that rotate an offset (FUN_00493360) into the translation added to every vertex also record the difference
+ * to the exact one, in 1/256 view units, and every projection made with that translation adds it. The game's integer
+ * view coordinates (near test, draw order, culling) are unchanged.
  *
  * Steady cars. The cars never settle either: with a steady camera their bodies, wheels and shadows shimmer (the
  * physics round to integers every frame; the wheels are placed from the body's position in whole world units). Each
@@ -77,7 +87,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.8.9"
+#define VERSION "0.9.0"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -323,6 +333,7 @@ static int Calls(unsigned int site, unsigned int target)
 static int g_hy = 160 * SUBPIXEL;   /* H * S for the screen y */
 static int g_znear = 80;            /* near branch: drawn as if at max(z, this) instead of at H (INI NearPlane) */
 static int g_zdiv;                  /* scratch of the near stub */
+static int g_persp;                 /* the depths of the projected points are recorded */
 
 /* Perspective correction: the depths of the projected points */
 #define VIEW_Z        0x00AE58C4u
@@ -382,19 +393,123 @@ static int DepthGet(unsigned int key)
 
 static int Clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-/* Called from every projection once the screen centre is added (integer code only: the game's registers are saved
- * by the stub, the FPU is not). */
-void __cdecl __attribute__((force_align_arg_pointer)) RecordDepth(void)
+/* Fine camera (see the top). The offsets the game rotates are whole units; "exact" is the offset in 1/4096 units. */
+#define GTE_ROTATE    0x00493360u       /* cdecl (in[3], out[3]): out = R * in >> 12, truncated towards zero */
+#define GTE_R         0x00AE5840u       /* its matrix R (4096 = 1), int16 */
+#define GTE_TR_X      0x00AE5948u       /* the translation added to each rotated vertex */
+#define GTE_TR_Y      0x00AE594Cu
+#define GTE_TR_Z      0x00AE5944u
+#define FINE_BITS     8
+#define FINE          (1 << FINE_BITS)  /* the difference is kept in 1/256 view units (1/8 stepped near the camera) */
+#define FINE_MAX      (8 * FINE)        /* a difference of 8 view units would mean a wrong assumption: not applied */
+
+enum { FINE_SECTOR, FINE_OBJECT, FINE_POINT, FINE_ANTENNA, FINE_SHADOW };
+
+static const struct { unsigned int at, kind; } g_fine_site[9] = {
+    {0x40FCC8, FINE_SECTOR},            /* FUN_0040FBE4: ground tiles */
+    {0x412D41, FINE_SECTOR},            /* FUN_00412C5D: the other sectors */
+    {0x428DEE, FINE_OBJECT},            /* FUN_00428CE1: scenery objects */
+    {0x42A56A, FINE_OBJECT},            /* FUN_0042A45D: car bodies and wheels */
+    {0x43EC02, FINE_OBJECT},            /* FUN_0043EAE6: wheel dust */
+    {0x4404B2, FINE_ANTENNA},           /* FUN_0043F45E */
+    {0x44123F, FINE_SHADOW},            /* FUN_00440ED1: car shadows */
+    {0x464A41, FINE_POINT},             /* FUN_00464935 and FUN_00464AF8: particles, flares, trails */
+    {0x464C04, FINE_POINT},
+};
+
+static int g_fine;                      /* the last recorded translation is valid */
+static int g_fine_tr[3], g_fine_d[3];   /* it, and what to add to it in 1/FINE view units */
+
+/* In place of the rotation at the nine sites. "frame" is the drawing function's ebp: [+8] the camera, [+0xC] what is
+ * drawn. Integer code only, as the game's caller expects. */
+void __cdecl __attribute__((force_align_arg_pointer)) FineRotate(const int *in, int *out, const unsigned char *frame,
+                                                                 unsigned int ret)
 {
-    int x = Clamp(*(volatile int *)SCR_SX, -CLAMP_ALL, CLAMP_ALL);
-    int y = Clamp(*(volatile int *)SCR_SY, -CLAMP_ALL, CLAMP_ALL);
+    static const unsigned char column[3][3] = {{1, 4, 0}, {6, 7, 5}, {9, 10, 8}};   /* R's int16 per row */
+    const unsigned char *cam = *(const unsigned char *const *)(frame + 8);
+    const unsigned char *what = *(const unsigned char *const *)(frame + 12);
+    const int *pos = (const int *)(cam + 0x1C);
+    long long exact[3];
+    unsigned int k;
+    int i, j, d[3];
+
+    ((void (__cdecl *)(const int *, int *))GTE_ROTATE)(in, out);
+    g_fine = 0;
+    for (k = 0; k < 9 && g_fine_site[k].at + 5 != ret; k++)
+        ;
+    if (k == 9)
+        return;
+    for (i = 0; i < 3; i++) {
+        long long whole = (long long)in[i] * 4096;
+        switch (g_fine_site[k].kind) {
+        case FINE_SECTOR:                       /* in = sector - camera / 4096 */
+            exact[i] = whole - pos[i] % 4096;
+            break;
+        case FINE_OBJECT:                       /* in = (object - camera) / 4096, the object's position at +4 */
+            exact[i] = whole + (*(const int *)(what + 4 + i * 4) - pos[i]) % 4096;
+            break;
+        case FINE_POINT:
+            exact[i] = whole + (*(const int *)(what + i * 4) - pos[i]) % 4096;
+            break;
+        case FINE_ANTENNA:                      /* in = whole offset on the car + (car - camera) / 4096 */
+            exact[i] = whole + (*(const int *)(what + 0x1B0 + i * 4) - pos[i]) % 4096;
+            break;
+        default: {                              /* the shadow's centre: the mean of the wheels and their ground */
+            const unsigned char *w = what + (i == 1 ? 0x2B4 : 0x2F8 + i * 4);
+            long long sum = 0;
+            for (j = 0; j < 4; j++)
+                sum += *(const int *)(w + j * 0x110);
+            exact[i] = sum / 4 - pos[i];
+        }
+        }
+    }
+    for (i = 0; i < 3; i++) {
+        long long sum = 0, fine;
+        for (j = 0; j < 3; j++)
+            sum += ((const short *)GTE_R)[column[i][j]] * exact[j];
+        fine = ((sum + (1 << (23 - FINE_BITS))) >> (24 - FINE_BITS)) - (long long)out[i] * FINE;
+        if (fine > FINE_MAX || fine < -FINE_MAX)
+            return;
+        d[i] = (int)fine;
+    }
+    for (i = 0; i < 3; i++) {
+        g_fine_tr[i] = out[i];
+        g_fine_d[i] = d[i];
+    }
+    g_fine = 1;
+}
+
+/* The rotation's call: FineRotate also gets the caller's frame and where it was called from. */
+void FineRotateEntry(void);
+__asm__(".text\n\t.globl _FineRotateEntry\n_FineRotateEntry:\n\tpushl (%esp)\n\tpushl %ebp\n\tpushl 16(%esp)\n"
+        "\tpushl 16(%esp)\n\tcall _FineRotate\n\taddl $16, %esp\n\tret\n");
+
+/* Called from every projection once the screen centre is added (integer code only: the game's registers are saved
+ * by the stub, the FPU is not): the point is projected again with the fine camera, and its depth recorded. */
+void __cdecl __attribute__((force_align_arg_pointer)) ProjectionEnd(void)
+{
     int h = *(volatile int *)PROJ_H, z = *(volatile int *)VIEW_Z;
-    int cx = Clamp(x, -160 * SUBPIXEL, 480 * SUBPIXEL), cy = Clamp(y, -160 * SUBPIXEL, 416 * SUBPIXEL);
+    int fine = g_fine && *(volatile int *)GTE_TR_X == g_fine_tr[0] && *(volatile int *)GTE_TR_Y == g_fine_tr[1] &&
+               *(volatile int *)GTE_TR_Z == g_fine_tr[2];
+    long long zz = (long long)z * FINE + (fine ? g_fine_d[2] : 0);         /* depth in 1/FINE view units */
+    int x, y, cx, cy;
     unsigned int w = W_ONE;
-    if (z <= h && h > 0)                                 /* the near branch draws it at max(z, g_znear) */
-        w = (unsigned int)(((long long)h * W_ONE) / (z > g_znear ? z : g_znear));
-    else if (h > 0)                                  /* else the near branch: not divided by z */
-        w = (unsigned int)(((long long)h * W_ONE) / z);
+    if (z <= h && zz < (long long)g_znear * FINE)                          /* the near branch draws from g_znear */
+        zz = (long long)g_znear * FINE;
+    if (fine && zz > 0) {
+        long long vx = (long long)*(volatile int *)VIEW_X * FINE + g_fine_d[0];
+        long long vy = (long long)*(volatile int *)VIEW_Y * FINE + g_fine_d[1];
+        *(volatile int *)SCR_SX = *(volatile int *)CENTRE_X + (int)(g_hx * vx / zz);
+        *(volatile int *)SCR_SY = *(volatile int *)CENTRE_Y + (int)(g_hy * vy / zz);
+    }
+    if (!g_persp)
+        return;
+    x = Clamp(*(volatile int *)SCR_SX, -CLAMP_ALL, CLAMP_ALL);
+    y = Clamp(*(volatile int *)SCR_SY, -CLAMP_ALL, CLAMP_ALL);
+    cx = Clamp(x, -160 * SUBPIXEL, 480 * SUBPIXEL);
+    cy = Clamp(y, -160 * SUBPIXEL, 416 * SUBPIXEL);
+    if (h > 0 && zz > 0)
+        w = (unsigned int)(((long long)h * W_ONE * FINE) / zz);
     if (!w) w = 1;
     DepthPut(DepthKey(x, y), w);
     if (cx != x || cy != y)                              /* subdivided polygons clamp their points again */
@@ -416,7 +531,6 @@ typedef struct { unsigned short poly, n; int w[16]; } Corrected;
 
 static Corrected g_corr[R3_MAX_POLYS];
 static unsigned int g_ncorr;
-static int g_persp;                 /* bug.exe records the depths */
 static int g_in3d, g_premultiplied;
 static unsigned char *g_r3;
 static unsigned int g_hits, g_misses, g_ambiguous;
@@ -637,8 +751,6 @@ static void LogPerspective(void)
  * of the picture are magnified up to 8 times (walls alongside the car smear and seem to bend as they pass). INI
  * MaxFOV caps the horizontal angle by zooming the drawn 3D picture around the screen centre (drawing only: the
  * game still culls and plays as before; the HUD is not zoomed). */
-#define CENTRE_X      0x00AE58C8u   /* the screen centre the projection adds (x S with subpixel precision) */
-#define CENTRE_Y      0x00AE58CCu
 static double g_zoom = 1.0;
 
 void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
@@ -717,10 +829,22 @@ static short *CamMatrix(unsigned char *cam, int i)   /* entry i of the three mat
     return (short *)(cam + 0x28 + i / 9 * 0x20) + i % 9;
 }
 
+/* The second and third matrices from the first, as FUN_0046BDD0 makes them: its transpose, and that with the y row
+ * times 0x1111 / 0x1000 (truncated towards zero). */
+static void CamDerive(short *m)
+{
+    int i;
+    for (i = 0; i < 9; i++) {
+        m[9 + i] = m[i % 3 * 3 + i / 3];
+        m[18 + i] = (short)(m[9 + i] * (i / 3 == 1 ? 0x1111 : 0x1000) / 0x1000);
+    }
+}
+
 static void CamHold(SteadyCam *s, unsigned char *cam)
 {
     Pose now;
     const Pose *last = &s->game;
+    short made[27];
     int i, cut;
     now.view = *(int *)(cam + CAM_VIEW);
     memcpy(now.pos, cam + CAM_POS, sizeof now.pos);
@@ -750,8 +874,14 @@ static void CamHold(SteadyCam *s, unsigned char *cam)
         int sum = now.m[i] + last->m[i];
         if (cut || abs(sum - s->sum_m[i]) > HOLD_TURN)
             s->sum_m[i] = sum;
-        *CamMatrix(cam, i) = s->drawn.m[i] = (short)(s->sum_m[i] >> 1);
+        s->drawn.m[i] = (short)(s->sum_m[i] >> 1);
     }
+    memcpy(made, now.m, sizeof made);
+    CamDerive(made);
+    if (!memcmp(made, now.m, sizeof made))       /* made as expected: the drawn ones are made the same way */
+        CamDerive(s->drawn.m);
+    for (i = 0; i < 27; i++)
+        *CamMatrix(cam, i) = s->drawn.m[i];
     s->game = now;
     s->have = s->held = 1;
 }
@@ -818,7 +948,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadyDrawn(void)
 #define CAR_INTS      (3 + CAR_WHEELS * 4 + PARTS_MAX * 2)
 #define CAR_SHORTS    (9 * (1 + CAR_WHEELS))     /* the body's matrix, then the wheels' */
 #define CAR_HOLD_TURN (4 * 2)           /* in sums of two (half units), as HOLD_TURN and HOLD_MOVE */
-#define CAR_HOLD_MOVE (512 * 2)         /* 1/8 world unit: the car is drawn in whole units relative to the camera */
+#define CAR_HOLD_MOVE (512 * 2)         /* 1/8 world unit: the physics' rounding at rest */
 #define CAR_SLOTS     32                /* 16 cars in the game's array, and the menu's */
 
 typedef struct {
@@ -1322,8 +1452,8 @@ static int PatchSubpixel(int wide, float k)
 }
 
 /* The end of every projection, "mov eax,[CY]; add [SY],eax" (the x add comes just before), calls a stub that does
- * the same and records the point's depth. The next instruction is a compare: the flags do not matter. */
-static int PatchPerspective(void)
+ * the same and then ProjectionEnd (fine camera, depth). The next instruction is a compare: the flags do not matter. */
+static int PatchProjectionEnd(void)
 {
     static const unsigned char pat[11] = {0xA1, 0xCC, 0x58, 0xAE, 0x00, 0x01, 0x05, 0x04, 0x59, 0xAE, 0x00};
     unsigned int at[PROJ_SITES], i;
@@ -1340,8 +1470,8 @@ static int PatchPerspective(void)
     }
     memcpy(p, pat, sizeof pat); p += sizeof pat;
     *p++ = 0x60;                                               /* pushad */
-    *p++ = 0xE8;                                               /* call RecordDepth */
-    rel = (int)((UINT_PTR)RecordDepth - (UINT_PTR)(p + 4));
+    *p++ = 0xE8;                                               /* call ProjectionEnd */
+    rel = (int)((UINT_PTR)ProjectionEnd - (UINT_PTR)(p + 4));
     memcpy(p, &rel, 4); p += 4;
     *p++ = 0x61;                                               /* popad */
     *p++ = 0xC3;
@@ -1398,6 +1528,18 @@ static int PatchCells(void)
     for (i = 0; i < 10; i++)
         if (!HookCall(add[i], ADD_PRIM, (const void *)AddCell))
             return 0;
+    return 1;
+}
+
+static int PatchFineCamera(void)
+{
+    int i;
+    for (i = 0; i < 9; i++)
+        if (!Calls(g_fine_site[i].at, GTE_ROTATE))
+            return 0;
+    for (i = 0; i < 9; i++)
+        if (!HookCall(g_fine_site[i].at, GTE_ROTATE, (const void *)FineRotateEntry))
+            return 0;                    /* the hooked ones work on their own */
     return 1;
 }
 
@@ -1567,14 +1709,28 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             else
                 Log("Field of view: %.0f degrees horizontally, under MaxFOV %d", atan(open) * 360.0 / 3.14159265358979, fov);
         }
-        if (!Wanted("PerspectiveCorrect"))
-            Log("Perspective correction: off");
-        else if (!subpixel || !limiter)
-            Log("Perspective correction: needs subpixel precision and the frame limiter patch, textures left affine");
-        else if ((g_persp = PatchPerspective()) != 0)
-            Log("Perspective correction: depth recorded at %d projections", PROJ_SITES);
-        else
-            Log("Perspective correction: %s not as expected, textures left affine", g_bad);
+        {
+            int fine = Wanted("FineCamera"), persp = Wanted("PerspectiveCorrect");
+            int ends = subpixel && (fine || (persp && limiter)) && PatchProjectionEnd();
+            g_persp = ends && persp && limiter;
+            if (!persp)
+                Log("Perspective correction: off");
+            else if (!subpixel || !limiter)
+                Log("Perspective correction: needs subpixel precision and the frame limiter patch, textures left affine");
+            else if (g_persp)
+                Log("Perspective correction: depth recorded at %d projections", PROJ_SITES);
+            else
+                Log("Perspective correction: %s not as expected, textures left affine", g_bad);
+            if (!fine)
+                Log("Fine camera: off");
+            else if (!subpixel)
+                Log("Fine camera: needs subpixel precision, the camera's fraction stays dropped");
+            else if (ends && PatchFineCamera())
+                Log("Fine camera: the 3D is drawn with the camera's and objects' fractions (9 rotations, %d projections)",
+                    PROJ_SITES);
+            else
+                Log("Fine camera: code not as expected, the camera's fraction stays dropped");
+        }
         if (!g_persp)
             Log("Subdivided polygons: need the perspective correction, left as they are");
         else if ((g_cells = PatchCells()) != 0)
