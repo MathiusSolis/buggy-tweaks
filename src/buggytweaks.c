@@ -121,14 +121,24 @@
  * (FUN_00491960, SuspendThread) right after. Under Wine a new thread first runs its start-up code holding the DLL
  * loader lock; suspended there, it kept the lock, and the main thread waited for it forever when it created the
  * window (about one start in six). The thread now starts in the mod, which notes that its start-up is over, and the
- * game's SuspendThread waits for that note (at most a second) before suspending it. */
+ * game's SuspendThread waits for that note (at most a second) before suspending it.
+ *
+ * Depth buffer. The game draws in ordering-table order (painter's algorithm, one place per polygon), so a polygon could
+ * be drawn over a wall in front of it (the save panel on the hub world's floor, seen through walls). The renderer opens
+ * Glide with an auxiliary buffer but never uses it: it is now a Z buffer (ooz from each vertex's W, apart from the
+ * texture's oow, which is unchanged) for the polygons of the 3D lists whose vertices all have a recorded depth. The
+ * order stays the game's. A polygon wins over what is there unless it is farther by more than DEPTH_TOLERANCE, so
+ * coplanar ones (decals, shadows) keep the painter's order: it is drawn testing with its depth pulled that much
+ * nearer, and an opaque one is drawn once more, depth only, with its true depth. Semi-transparent ones do not write
+ * depth. Everything else (sky, effects with unknown points, HUD, menus, images) is drawn as before, without test or
+ * write. Needs the perspective correction. */
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.9.9"
+#define VERSION "0.10.0"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -747,6 +757,9 @@ typedef struct { unsigned short poly, n; int w[16]; } Corrected;
 static Corrected g_corr[R3_MAX_POLYS];
 static unsigned int g_ncorr;
 static int g_in3d, g_premultiplied;    /* the polygon being clipped holds u * W, v * W, already inset */
+static int g_depthbuf;                 /* INI DepthBuffer */
+static double g_zk;                    /* the polygon being clipped: depth W = its vertices' field 2 * g_zk; 0 none */
+static unsigned int g_depthed;
 static unsigned char *g_r3;
 static unsigned int g_hits, g_misses, g_ambiguous, g_clipped, g_behind, g_screen, g_resolved;
 /* Texture inset of whole corrected polygons, in 1/16 texel (INI UVShrink). The renderer moves every u, v one texel
@@ -1148,6 +1161,7 @@ static ClipList *NearPolygon(const ClipList *in, int ox, int oy, int *d0, int *d
     for (i = 0; i < m; i++)
         if (q[i].p[2] < nearest)
             nearest = q[i].p[2];
+    g_zk = (double)*(volatile int *)PROJ_H * FINE / nearest;          /* back from relative W to the table's */
     for (i = 0; i < m; i++) {
         int *v = out[i + 1];
         /* only the ratios of one polygon's W matter: the nearest vertex gets W_ONE, so u * W fits an int32 */
@@ -1329,11 +1343,18 @@ static void LogMissed(const ClipList *in, int ox, int oy, int missed, int site)
     Log("Missed: call %#x, primitive code %#x:%s", site, g_prim ? g_prim[7] : 0, text);
 }
 
+/* W of a point drawn by the near branch (at NearPlane, not at its depth): such polygons get no depth. */
+static int NearBranchW(void)
+{
+    return (int)((long long)*(volatile int *)PROJ_H * W_ONE / g_znear);
+}
+
 /* Before the renderer clips a textured polygon: u and v become u * W, v * W (one W for all if a vertex has no depth),
  * and the polygon is clipped to the screen. */
 void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void *out)
 {
     g_premultiplied = 0;
+    g_zk = 0.0;
     if (g_in3d && in->n > 0 && in->n <= 4 && g_ncorr < R3_MAX_POLYS &&
         *(unsigned int *)(g_r3 + R3_BATCH_N) < R3_MAX_POLYS) {
         int ox = *(short *)(g_r3 + R3_OFS_X), oy = *(short *)(g_r3 + R3_OFS_X + 4);
@@ -1363,6 +1384,13 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
             if (missed || ambiguous)                  /* affine: one W */
                 for (i = 0; i < in->n; i++)
                     w[i] = W_ONE;
+            else {
+                int wnear = NearBranchW();
+                for (i = 0; i < in->n && w[i] < wnear; i++)
+                    ;
+                if (i == in->n)
+                    g_zk = 1.0;
+            }
             Premultiply(in, w);
             FineCellUV(in, w, ox, oy);
             poly = in;
@@ -1385,6 +1413,225 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
 /* The renderer's draw functions hold their primitive in esi when they call the clipper. */
 void PreClipEntry(void);
 __asm__(".text\n\t.globl _PreClipEntry\n_PreClipEntry:\n\tmovl %esi, _g_prim\n\tjmp _PreClip\n");
+
+/* Depth buffer (see the top). r_3dfx2.dll: its Glide function pointers and the batch's per-polygon blend mode. */
+#define R3_CLIP_X     0x6360u       /* cdecl (in, out): clips in x, after the y clipper */
+#define R3_GR_LINE    0xD0A8u
+#define R3_GR_POLYGON 0xD0BCu       /* grDrawPolygonVertexList(n, vertices) */
+#define R3_GR_ALPHATEST 0xD058u
+#define R3_GR_ALPHAREF  0xD05Cu
+#define R3_GR_CLEAR   0xD060u
+#define R3_GR_COLORMASK 0xD080u
+#define R3_GR_DEPTHFUNC 0xD094u
+#define R3_GR_DEPTHMODE 0xD098u
+#define R3_GR_DEPTHMASK 0xD09Cu
+#define R3_BATCH_ABR  0x593984u     /* int32 per polygon: its PlayStation blend mode (0 also for opaque ones) */
+#define GV_OOZ        0x18u         /* GrVertex: ooz, then a */
+#define GV_A          0x1Cu
+#define GR_ZBUFFER    1
+#define GR_DISABLE    0
+#define GR_GREATER    4
+#define GR_GEQUAL     6
+#define GR_ALWAYS     7
+#define OOZ_PER_W     (65535.0 / (8.0 * W_ONE))   /* larger is nearer; 65535 at z 20 */
+#define DEPTH_TOLERANCE 1.01f       /* a polygon up to 1% farther than what is there still wins */
+
+typedef void (__stdcall *Gr1)(int);
+typedef void (__stdcall *Gr2)(int, int);
+typedef void (__stdcall *Gr3)(unsigned int, int, int);
+typedef void (__stdcall *GrDraw)(int, void *);
+typedef void (__stdcall *GrLine)(void *, void *);
+#define GR(type, at)  ((type)*(void **)(g_r3 + (at)))
+
+static float g_ooz[R3_MAX_POLYS][BATCH_VERTS];
+static unsigned char g_zn[R3_MAX_POLYS];          /* vertex count of a batch polygon with depth, else 0 */
+static int g_zany;                                /* the batch has polygons with depth */
+static int g_zon, g_zfunc, g_zmask;               /* the depth buffer is on, and its state */
+
+/* Before the renderer clips an untextured polygon: each vertex's W rides through the clippers in its free field. */
+void __cdecl __attribute__((force_align_arg_pointer)) PreClipPlain(ClipList *in, void *out)
+{
+    g_zk = 0.0;
+    if (g_in3d && in->n > 0 && in->n <= 4) {
+        int ox = *(short *)(g_r3 + R3_OFS_X), oy = *(short *)(g_r3 + R3_OFS_X + 4);
+        int wnear = NearBranchW(), i;
+        for (i = 0; i < in->n; i++) {
+            int *v = in->v + i * 8;
+            int w = DepthGet(DepthKey(v[0] - ox, v[1] - oy));
+            if (w <= 0 || w >= wnear)
+                break;
+            v[2] = w;
+        }
+        if (i == in->n)
+            g_zk = 1.0;
+    }
+    ((void (__cdecl *)(ClipList *, void *))(g_r3 + R3_CLIP_Y))(in, out);
+}
+
+/* After the x clipper: the depths of the polygon about to be appended to the batch. */
+void __cdecl __attribute__((force_align_arg_pointer)) PostClip(void *in, ClipList *out)
+{
+    unsigned int at;
+    int i;
+    ((void (__cdecl *)(void *, void *))(g_r3 + R3_CLIP_X))(in, out);
+    at = *(unsigned int *)(g_r3 + R3_BATCH_N);
+    if (at >= R3_MAX_POLYS)
+        return;
+    g_zn[at] = 0;
+    if (g_in3d && g_zk > 0.0 && out->n > 0 && out->n <= BATCH_VERTS) {
+        for (i = 0; i < out->n && out->v[i * 8 + 2] > 0; i++) {
+            double z = out->v[i * 8 + 2] * g_zk * OOZ_PER_W;
+            g_ooz[at][i] = z < 65535.0 ? (float)z : 65535.0f;
+        }
+        if (i == out->n) {
+            g_zn[at] = (unsigned char)i;
+            g_zany = 1;
+            g_depthed++;
+        }
+    }
+    g_zk = 0.0;
+}
+
+static void DepthState(int func, int mask)
+{
+    if (func != g_zfunc)
+        GR(Gr1, R3_GR_DEPTHFUNC)(g_zfunc = func);
+    if (mask != g_zmask)
+        GR(Gr1, R3_GR_DEPTHMASK)(g_zmask = mask);
+}
+
+/* The first polygon of a batch that has depths: the buffer is cleared to farthest, the colour left as it is. */
+static void DepthStart(void)
+{
+    g_zon = 1;
+    g_zfunc = g_zmask = -1;
+    GR(Gr1, R3_GR_DEPTHMODE)(GR_ZBUFFER);
+    DepthState(GR_ALWAYS, 1);
+    GR(Gr2, R3_GR_COLORMASK)(0, 0);
+    GR(Gr3, R3_GR_CLEAR)(0, 0, 0);
+    GR(Gr2, R3_GR_COLORMASK)(1, 0);
+}
+
+static void DrawBatch(unsigned char *v, int n, int line)
+{
+    if (line)
+        GR(GrLine, R3_GR_LINE)(v, v + R3_VSTRIDE);
+    else
+        GR(GrDraw, R3_GR_POLYGON)(n, v);
+}
+
+static void SetOoz(unsigned char *v, const float *ooz, int n, float scale)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        *(float *)(v + i * R3_VSTRIDE + GV_OOZ) = ooz[i] * scale;
+}
+
+static void DrawWithDepth(unsigned char *v, int n, int line)
+{
+    unsigned int at = (unsigned int)(v - (g_r3 + R3_BATCH + 4)) / R3_STRIDE;
+    if (!g_zany) {
+        DrawBatch(v, n, line);
+        return;
+    }
+    if (!g_zon)
+        DepthStart();
+    if (at >= R3_MAX_POLYS || g_zn[at] != n) {
+        DepthState(GR_ALWAYS, 0);
+        DrawBatch(v, n, line);
+        return;
+    }
+    SetOoz(v, g_ooz[at], n, DEPTH_TOLERANCE);
+    DepthState(GR_GEQUAL, 0);
+    DrawBatch(v, n, line);
+    if (((const int *)(g_r3 + R3_BATCH_ABR))[at] || *(const float *)(v + GV_A) < 254.0f)
+        return;                                              /* semi-transparent: tested only */
+    SetOoz(v, g_ooz[at], n, 1.0f);
+    DepthState(GR_GEQUAL, 1);
+    GR(Gr2, R3_GR_COLORMASK)(0, 0);
+    GR(Gr1, R3_GR_ALPHAREF)(0);
+    GR(Gr1, R3_GR_ALPHATEST)(GR_GREATER);                    /* invisible texels write no depth */
+    DrawBatch(v, n, line);
+    GR(Gr1, R3_GR_ALPHATEST)(GR_ALWAYS);
+    GR(Gr2, R3_GR_COLORMASK)(1, 0);
+}
+
+void __stdcall __attribute__((force_align_arg_pointer)) DepthPolygon(int n, unsigned char *v)
+{
+    DrawWithDepth(v, n, 0);
+}
+
+void __stdcall __attribute__((force_align_arg_pointer)) DepthLine(unsigned char *a, unsigned char *b)
+{
+    (void)b;                                                 /* the next vertex */
+    DrawWithDepth(a, 2, 1);
+}
+
+/* In place of the store that empties the batch once it is drawn. */
+void __cdecl __attribute__((force_align_arg_pointer)) DepthEnd(void)
+{
+    if (g_zon) {
+        DepthState(GR_ALWAYS, 1);
+        GR(Gr1, R3_GR_DEPTHMODE)(GR_DISABLE);
+        g_zon = 0;
+    }
+    g_zany = 0;
+    memset(g_zn, 0, sizeof g_zn);
+    *(unsigned int *)(g_r3 + R3_BATCH_N) = 0;
+}
+
+/* A call to "to" over len bytes of the renderer's code, padded with nops. */
+static int PatchCall(unsigned char *at, const void *to, int len)
+{
+    unsigned char code[10];
+    int rel = (int)((UINT_PTR)to - ((UINT_PTR)at + 5));
+    DWORD old;
+    if (!VirtualProtect(at, len, PAGE_EXECUTE_READWRITE, &old))
+        return 0;
+    memset(code, 0x90, sizeof code);
+    code[0] = 0xE8;
+    memcpy(code + 1, &rel, 4);
+    memcpy(at, code, len);
+    VirtualProtect(at, len, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, len);
+    return 1;
+}
+
+/* The six untextured clip calls, the ten x clip calls and RenderScene's two draws and batch reset. All or nothing. */
+static int HookDepth(unsigned char *b)
+{
+    static const unsigned int clipy[6] = {0x27AF, 0x2B04, 0x2DAC, 0x3EAF, 0x4204, 0x456C};
+    static const unsigned int clipx[10] = {0x1429, 0x196C, 0x1E66, 0x240F, 0x27C1, 0x2B16, 0x2DBE, 0x3EC1, 0x4216,
+                                           0x457E};
+    static const unsigned int fn[7] = {R3_GR_ALPHATEST, R3_GR_ALPHAREF, R3_GR_CLEAR, R3_GR_COLORMASK,
+                                       R3_GR_DEPTHFUNC, R3_GR_DEPTHMODE, R3_GR_DEPTHMASK};
+    unsigned char *line = b + 0x508C, *poly = b + 0x5096, *reset = b + 0x50B2;
+    unsigned int base = (unsigned int)(UINT_PTR)b, i;
+    for (i = 0; i < 6; i++)
+        if (b[clipy[i]] != 0xE8 || clipy[i] + 5 + *(int *)(b + clipy[i] + 1) != R3_CLIP_Y)
+            return 0;
+    for (i = 0; i < 10; i++)
+        if (b[clipx[i]] != 0xE8 || clipx[i] + 5 + *(int *)(b + clipx[i] + 1) != R3_CLIP_X)
+            return 0;
+    for (i = 0; i < 7; i++)
+        if (!*(void **)(b + fn[i]))
+            return 0;
+    if (line[0] != 0xFF || line[1] != 0x15 || *(unsigned int *)(line + 2) != base + R3_GR_LINE ||
+        poly[0] != 0xFF || poly[1] != 0x15 || *(unsigned int *)(poly + 2) != base + R3_GR_POLYGON ||
+        reset[0] != 0xC7 || reset[1] != 0x05 || *(unsigned int *)(reset + 2) != base + R3_BATCH_N ||
+        *(unsigned int *)(reset + 6) != 0)
+        return 0;
+    /* the reset first, then what records, then the draws: a half-hooked renderer draws as before */
+    if (!PatchCall(reset, (const void *)DepthEnd, 10))
+        return 0;
+    for (i = 0; i < 10; i++)
+        if (!HookCall(base + clipx[i], base + R3_CLIP_X, (const void *)PostClip))
+            return 0;
+    for (i = 0; i < 6; i++)
+        if (!HookCall(base + clipy[i], base + R3_CLIP_Y, (const void *)PreClipPlain))
+            return 0;
+    return PatchCall(line, (const void *)DepthLine, 6) && PatchCall(poly, (const void *)DepthPolygon, 6);
+}
 
 /* In place of the renderer's UV shrink: a polygon holding u * W, v * W is inset already, and only the clipped
  * vertices' W are kept for the batch polygon. */
@@ -1460,6 +1707,9 @@ static int HookRenderer(unsigned char *b)
         return 0;
     }
     Log("Perspective correction: 8 calls hooked in r_3dfx2.dll");
+    if (g_depthbuf)
+        Log(HookDepth(b) ? "Depth buffer: 19 places hooked in r_3dfx2.dll"
+                         : "Depth buffer: r_3dfx2.dll not as expected, painter's order as before");
     return 1;
 }
 
@@ -1477,9 +1727,10 @@ static void LogPerspective(void)
         lines++;
         since = now;
         Log("Perspective correction, second %d: %u polygons corrected, %u missed, %u ambiguous, %u cells, "
-            "%u near-clipped, %u behind the near plane, %u screen-clipped, %u shared screen points told apart", lines,
-            g_hits, g_misses, g_ambiguous, g_ncells, g_clipped, g_behind, g_screen, g_resolved);
-        g_hits = g_misses = g_ambiguous = g_ncells = g_clipped = g_behind = g_screen = g_resolved = 0;
+            "%u near-clipped, %u behind the near plane, %u screen-clipped, %u shared screen points told apart, "
+            "%u with depth", lines,
+            g_hits, g_misses, g_ambiguous, g_ncells, g_clipped, g_behind, g_screen, g_resolved, g_depthed);
+        g_hits = g_misses = g_ambiguous = g_ncells = g_clipped = g_behind = g_screen = g_resolved = g_depthed = 0;
         if (lines == 3)                                  /* TEMP */
             g_misslog = 32;
     }
@@ -2567,6 +2818,14 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
                     PROJ_SITES);
             else
                 Log("Fine camera: code not as expected, the camera's fraction stays dropped");
+            g_depthbuf = Wanted("DepthBuffer");
+            if (!g_depthbuf)
+                Log("Depth buffer: off");
+            else if (!g_persp) {
+                g_depthbuf = 0;
+                Log("Depth buffer: needs the perspective correction, painter's order as before");
+            } else
+                Log("Depth buffer: on for the 3D (Z buffer, coplanar tolerance 1%%)");
             g_cells = (g_persp || g_finesub) && PatchCells();
             if (!g_persp)
                 Log("Subdivided polygons: need the perspective correction, their texture is left as it is");
