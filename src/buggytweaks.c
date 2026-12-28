@@ -54,6 +54,13 @@
  * does to a polygon left whole, notes the cells the subdivider adds to the list, and the renderer leaves their u, v
  * as they are. Needs the perspective correction's renderer hooks.
  *
+ * Steady camera. The game's follow camera never settles: its smoothing with integer rounding alternates between two
+ * poses on every frame (standing beside a wall too, at any step rate), which subpixel precision makes visible as a
+ * shimmer of walls and a judder at speed. For drawing only, the camera's position and matrices are the mean of this
+ * frame's and the previous one's, and it moves only once that mean is a little away (the camera also sways slowly at
+ * rest): from the first scene builder (the sky, 0x40A6C0) to the call after the last one (0x40A8B1), then the game's
+ * values are put back. Its smoothing, physics and logic never see the drawn pose.
+ *
  * Start-up hang. The game creates a worker thread (FUN_00491880, start routine 0x491210) and may suspend it
  * (FUN_00491960, SuspendThread) right after. Under Wine a new thread first runs its start-up code holding the DLL
  * loader lock; suspended there, it kept the lock, and the main thread waited for it forever when it created the
@@ -65,7 +72,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.8.5"
+#define VERSION "0.8.8"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -284,6 +291,11 @@ static int HookCall(unsigned int site, unsigned int target, const void *to)
     VirtualProtect((void *)site, 5, old, &old);
     FlushInstructionCache(GetCurrentProcess(), (void *)site, 5);
     return 1;
+}
+
+static int Calls(unsigned int site, unsigned int target)
+{
+    return *(unsigned char *)site == 0xE8 && site + 5 + *(int *)(site + 1) == target;
 }
 
 /* Subpixel precision */
@@ -671,6 +683,115 @@ void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
         *clip[i] = old_clip[i];
 }
 
+/* Steady camera. Every frame FUN_00407F8E runs the logic, updates the cameras (FUN_0046BDD0 at 0x40A68F, 0x40A6AF),
+ * builds the drawing lists from them (sky 0x40A6C0, then world, effects and HUD) and joins at 0x40A8B1. A paused
+ * frame skips the update and enters at the sky too, so both ends are on every path.
+ * Camera struct: +0 view and its type, +0x1C position (3 int32, 4096 = one world unit), +0x28 rotation matrix (9
+ * int16, 4096 = 1), +0x48 its transpose, +0x68 the transpose with the y row scaled for the screen. */
+#define CAM_FIRST     0x008B1334u
+#define CAM_NEXT      0x89CCu           /* the second player's camera follows (split screen) */
+#define CAM_SPLIT     0x00AE3A78u       /* not 0: two cameras */
+#define CAM_VIEW      0x00u
+#define CAM_POS       0x1Cu
+#define SKY_CALL      0x0040A6C0u
+#define SKY_DRAW      0x004273A0u       /* cdecl (camera) */
+#define DRAWN_CALL    0x0040A8B1u
+#define DRAWN_NEXT    0x00453AC1u       /* cdecl () */
+#define CUT_MOVE      (512 * 4096)      /* a camera moving more than this in one frame has jumped */
+#define CUT_TURN      512               /* or turning more (about 7 degrees): fast turns stay far below */
+#define HOLD_TURN     2                 /* drawn matrix entries follow the mean only once it is 1 unit away */
+#define HOLD_MOVE     (64 * 2)          /* and positions once 64 (1/64 world unit) away: the camera's slow sway at rest */
+
+#define CAM_BOX       0x88u             /* 6 int32 following the position (+0x88..+0x9C), they alternate with it */
+typedef struct { int view, pos[3], box[6]; short m[27]; } Pose;
+typedef struct { Pose game, drawn; int have, held, sum_pos[9], sum_m[27]; } SteadyCam;
+static SteadyCam g_cam[2];
+
+static short *CamMatrix(unsigned char *cam, int i)   /* entry i of the three matrices */
+{
+    return (short *)(cam + 0x28 + i / 9 * 0x20) + i % 9;
+}
+
+static void CamHold(SteadyCam *s, unsigned char *cam)
+{
+    Pose now;
+    const Pose *last = &s->game;
+    int i, cut;
+    now.view = *(int *)(cam + CAM_VIEW);
+    memcpy(now.pos, cam + CAM_POS, sizeof now.pos);
+    memcpy(now.box, cam + CAM_BOX, sizeof now.box);
+    for (i = 0; i < 27; i++)
+        now.m[i] = *CamMatrix(cam, i);
+    cut = !s->have || now.view != last->view;
+    for (i = 0; !cut && i < 3; i++)
+        cut = llabs((long long)now.pos[i] - last->pos[i]) > CUT_MOVE;
+    for (i = 0; !cut && i < 27; i++)
+        cut = abs(now.m[i] - last->m[i]) > CUT_TURN;
+    if (cut)
+        last = &now;
+    /* The mean of the last two poses cancels the frame-to-frame alternation; kept as sums (half units), the drawn
+     * pose then moves only once the mean is a little away, so the slow sway at rest does not step it either. */
+    for (i = 0; i < 9; i++) {
+        int a = i < 3 ? now.pos[i] : now.box[i - 3], b = i < 3 ? last->pos[i] : last->box[i - 3];
+        int sum = (int)(((long long)a + b) >> 1) * 2;            /* stays in range: halves first */
+        if (cut || llabs((long long)sum - s->sum_pos[i]) > HOLD_MOVE)
+            s->sum_pos[i] = sum;
+        if (i < 3)
+            *(int *)(cam + CAM_POS + i * 4) = s->drawn.pos[i] = s->sum_pos[i] / 2;
+        else
+            *(int *)(cam + CAM_BOX + (i - 3) * 4) = s->drawn.box[i - 3] = s->sum_pos[i] / 2;
+    }
+    for (i = 0; i < 27; i++) {
+        int sum = now.m[i] + last->m[i];
+        if (cut || abs(sum - s->sum_m[i]) > HOLD_TURN)
+            s->sum_m[i] = sum;
+        *CamMatrix(cam, i) = s->drawn.m[i] = (short)(s->sum_m[i] >> 1);
+    }
+    s->game = now;
+    s->have = s->held = 1;
+}
+
+/* Put the game's values back, except where the game has written since. */
+static void CamRelease(SteadyCam *s, unsigned char *cam)
+{
+    int i;
+    if (!s->held)
+        return;
+    s->held = 0;
+    for (i = 0; i < 3; i++) {
+        int *pos = (int *)(cam + CAM_POS + i * 4);
+        if (*pos == s->drawn.pos[i])
+            *pos = s->game.pos[i];
+    }
+    for (i = 0; i < 6; i++) {
+        int *box = (int *)(cam + CAM_BOX + i * 4);
+        if (*box == s->drawn.box[i])
+            *box = s->game.box[i];
+    }
+    for (i = 0; i < 27; i++)
+        if (*CamMatrix(cam, i) == s->drawn.m[i])
+            *CamMatrix(cam, i) = s->game.m[i];
+}
+
+/* In place of the first camera's sky call: from here on the scene is built. */
+void __cdecl __attribute__((force_align_arg_pointer)) SteadySky(unsigned char *cam)
+{
+    CamHold(&g_cam[0], (unsigned char *)CAM_FIRST);
+    if (*(volatile int *)CAM_SPLIT)
+        CamHold(&g_cam[1], (unsigned char *)(CAM_FIRST + CAM_NEXT));
+    else
+        g_cam[1].have = 0;
+    ((void (__cdecl *)(void *))SKY_DRAW)(cam);
+}
+
+/* In place of the call after the last scene builder. */
+void __cdecl __attribute__((force_align_arg_pointer)) SteadyDrawn(void)
+{
+    CamRelease(&g_cam[0], (unsigned char *)CAM_FIRST);
+    CamRelease(&g_cam[1], (unsigned char *)(CAM_FIRST + CAM_NEXT));
+    ((void (__cdecl *)(void))DRAWN_NEXT)();
+}
+
 /* The patches are collected while the code is checked, and written only if everything was found. */
 typedef struct { unsigned int at; unsigned char len, bytes[20]; } Patch;
 #define MAX_PATCHES   2700
@@ -1027,11 +1148,6 @@ static void QueueScreenUnits(unsigned char **mem)
     *mem = p;
 }
 
-static int Calls(unsigned int site, unsigned int target)
-{
-    return *(unsigned char *)site == 0xE8 && site + 5 + *(int *)(site + 1) == target;
-}
-
 /* k: the wide screen's widening of x, 1 without it. */
 static int PatchSubpixel(int wide, float k)
 {
@@ -1150,6 +1266,15 @@ static int PatchCells(void)
         if (!HookCall(add[i], ADD_PRIM, (const void *)AddCell))
             return 0;
     return 1;
+}
+
+static int PatchSteadyCamera(void)
+{
+    if (!Calls(SKY_CALL, SKY_DRAW) || !Calls(DRAWN_CALL, DRAWN_NEXT))
+        return 0;
+    /* the restoring end first: alone it does nothing */
+    return HookCall(DRAWN_CALL, DRAWN_NEXT, (const void *)SteadyDrawn) &&
+           HookCall(SKY_CALL, SKY_DRAW, (const void *)SteadySky);
 }
 
 static int Wanted(const char *key)  /* an on/off key, on by default */
@@ -1311,6 +1436,12 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
                 g_shrink >= 8);
         else
             Log("Subdivided polygons: code not as expected, cells inset one by one as before");
+        if (!Wanted("SteadyCamera"))
+            Log("Steady camera: off");
+        else if (PatchSteadyCamera())
+            Log("Steady camera: the 3D is drawn from the mean of the last two camera poses (drawing only)");
+        else
+            Log("Steady camera: frame code not as expected, camera left as it is");
         if (PatchWorker())
             Log("Start-up: worker thread suspended only after its start-up (no hang)");
         else
