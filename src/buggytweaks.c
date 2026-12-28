@@ -138,7 +138,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.10.0"
+#define VERSION "0.10.2"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -1809,8 +1809,15 @@ void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
 #define DRAWN_NEXT    0x00453AC1u       /* cdecl () */
 #define CUT_MOVE      (512 * 4096)      /* a camera moving more than this in one frame has jumped */
 #define CUT_TURN      512               /* or turning more (about 7 degrees): fast turns stay far below */
-#define HOLD_TURN     2                 /* drawn matrix entries follow the mean only once it is 1 unit away */
-#define HOLD_MOVE     (64 * 2)          /* and positions once 64 (1/64 world unit) away: the camera's slow sway at rest */
+#define HOLD_TURN     2                 /* drawn matrix entries trail the mean by at most 1 unit */
+#define HOLD_MOVE     (1024 * 2)        /* and positions by at most 1/4 world unit: the camera's slow sway at rest
+                                         * stays inside it, so the picture stands still, and when the camera moves the
+                                         * drawn one follows at that distance without any step */
+/* A rope: the held value moves only as far as needed to stay within "len" of the target (no jump on release). */
+static long long Rope(long long held, long long target, long long len)
+{
+    return target - held > len ? target - len : held - target > len ? target + len : held;
+}
 
 #define CAM_BOX       0x88u             /* 6 int32 following the position (+0x88..+0x9C), they alternate with it */
 typedef struct { int view, pos[3], box[6]; short m[27]; } Pose;
@@ -1856,8 +1863,7 @@ static void CamHold(SteadyCam *s, unsigned char *cam)
     for (i = 0; i < 9; i++) {
         int a = i < 3 ? now.pos[i] : now.box[i - 3], b = i < 3 ? last->pos[i] : last->box[i - 3];
         int sum = (int)(((long long)a + b) >> 1) * 2;            /* stays in range: halves first */
-        if (cut || llabs((long long)sum - s->sum_pos[i]) > HOLD_MOVE)
-            s->sum_pos[i] = sum;
+        s->sum_pos[i] = cut ? sum : (int)Rope(s->sum_pos[i], sum, HOLD_MOVE);
         if (i < 3)
             *(int *)(cam + CAM_POS + i * 4) = s->drawn.pos[i] = s->sum_pos[i] / 2;
         else
@@ -1865,8 +1871,7 @@ static void CamHold(SteadyCam *s, unsigned char *cam)
     }
     for (i = 0; i < 27; i++) {
         int sum = now.m[i] + last->m[i];
-        if (cut || abs(sum - s->sum_m[i]) > HOLD_TURN)
-            s->sum_m[i] = sum;
+        s->sum_m[i] = cut ? sum : (int)Rope(s->sum_m[i], sum, HOLD_TURN);
         s->drawn.m[i] = (short)(s->sum_m[i] >> 1);
     }
     memcpy(made, now.m, sizeof made);
@@ -1941,6 +1946,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadyDrawn(void)
 #define CAR_INTS      (3 + CAR_WHEELS * 4 + PARTS_MAX * 2)
 #define CAR_SHORTS    (9 * (1 + CAR_WHEELS))     /* the body's matrix, then the wheels' */
 #define CAR_HOLD_TURN (4 * 2)           /* in sums of two (half units), as HOLD_TURN and HOLD_MOVE */
+#define WHEEL_HOLD_TURN (48 * 2)       /* wheels creep round at rest: up to about 0.7 degrees of rope */
 #define CAR_HOLD_MOVE (512 * 2)         /* 1/8 world unit: the physics' rounding at rest */
 #define CAR_SLOTS     32                /* 16 cars in the game's array, and the menu's */
 
@@ -2000,8 +2006,7 @@ static void CarAdvance(SteadyCarPose *s, const int *now, int n, const short *m)
         cut = abs(m[i] - s->mgame[i]) > CUT_TURN;
     for (i = 0; i < n; i++) {
         int sum = (int)(((long long)now[i] + (cut ? now[i] : s->game[i])) >> 1) * 2;
-        if (cut || llabs((long long)sum - s->sum[i]) > CAR_HOLD_MOVE)
-            s->sum[i] = sum;
+        s->sum[i] = cut ? sum : (int)Rope(s->sum[i], sum, CAR_HOLD_MOVE);
         s->drawn[i] = s->sum[i] / 2;
         s->game[i] = now[i];
     }
@@ -2011,8 +2016,7 @@ static void CarAdvance(SteadyCarPose *s, const int *now, int n, const short *m)
             spun = abs(m[i] - s->mgame[i]) > CUT_TURN;
         for (i = j; i < j + 9; i++) {
             int sum = m[i] + (spun ? m[i] : s->mgame[i]);
-            if (spun || abs(sum - s->msum[i]) > CAR_HOLD_TURN)
-                s->msum[i] = sum;
+            s->msum[i] = spun ? sum : (int)Rope(s->msum[i], sum, j ? WHEEL_HOLD_TURN : CAR_HOLD_TURN);
             s->mdrawn[i] = (short)(s->msum[i] >> 1);
             s->mgame[i] = m[i];
         }
