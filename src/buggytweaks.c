@@ -44,8 +44,9 @@
  * notes the screen point and W = H / z in a table (also where the point lands after the subdivision path's clamps).
  * When the 3dfx renderer draws a textured polygon of the 3D lists and every vertex is in the table, its u, v are
  * multiplied by W before clipping (screen-space interpolation of u * W and W is then perspective-correct), the
- * renderer's UV shrink is done in the same terms, and after the walk each vertex gets oow = W for Glide. Polygons
- * with an unknown or ambiguous vertex stay affine. Needs Subpixel and the frame limiter patch (it counts frames).
+ * renderer's UV shrink is done on the whole polygon's vertices first, and after the walk each vertex gets oow = W
+ * (the polygon's largest = 1) for Glide. Polygons with an unknown or ambiguous vertex stay affine (one W for all).
+ * Needs Subpixel and the frame limiter patch (it counts frames).
  *
  * Subdivided polygons. The game cuts a polygon near the camera into 4x4 cells (six subdividers), and the renderer
  * moved each cell's u, v 1 texel towards the cell's own centre: the texture did not go on from cell to cell (a broken
@@ -90,6 +91,20 @@
  * no detail is lost). Subdividers 0 and 3 also split the cells along the parent's diagonal the other way, which would
  * fold them off those triangles: their vertices are turned by one.
  *
+ * Near clipping. The points the game draws with its near branch (moved to NearPlane) or clamps to -0x400..0x400 are not
+ * where they belong, and their W is wrong, so walls and ground beside and behind the car warped as it moved. The exact
+ * view coordinates of every projected point are recorded with its screen point too. A textured polygon with such a
+ * vertex is rebuilt for drawing: clipped in view space against the plane z = NearClip (u, v and colour interpolated
+ * there, the renderer's two triangles kept), each vertex projected exactly with W from its true z, and that polygon is
+ * what is clipped to the screen. Untextured polygons are drawn as before. Needs the perspective correction.
+ *
+ * Screen clipping. The renderer's clippers treat a polygon as one ring and draw what is left as a fan from its first
+ * vertex, so a quad crossing a screen edge lost its two triangles, and on a quad that is not flat (in space or in u, v)
+ * the texture inside moved with the crossing points: near walls, slopes and ground swam. Its UV shrink, towards the
+ * mean of the clipped vertices, slid them too. Textured 3D polygons are now clipped here: each of the two triangles on
+ * its own, and the two pieces joined into one ring that starts on their diagonal, so the renderer's fan draws exactly
+ * them. The renderer's clip rectangle is one unit wider meanwhile, so it passes the polygon unchanged.
+ *
  * Steady cars. The cars never settle either: with a steady camera their bodies, wheels and shadows shimmer (the
  * physics round to integers every frame; the wheels are placed from the body's position in whole world units). Each
  * car is drawn (FUN_0043F21B) from the mean of its last two poses, with the same kind of dead zone, and gets the
@@ -106,7 +121,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.9.3"
+#define VERSION "0.9.6"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -353,6 +368,7 @@ static int g_hy = 160 * SUBPIXEL;   /* H * S for the screen y */
 static int g_znear = 80;            /* near branch: drawn as if at max(z, this) instead of at H (INI NearPlane) */
 static int g_zdiv;                  /* scratch of the near stub */
 static int g_persp;                 /* the depths of the projected points are recorded */
+static int g_nearclip;              /* near clipping plane in view units, 0 off (INI NearClip) */
 
 /* Perspective correction: the depths of the projected points */
 #define VIEW_Z        0x00AE58C4u
@@ -410,6 +426,55 @@ static int DepthGet(unsigned int key)
     return -1;
 }
 
+/* Near clipping: the exact view coordinates (1/FINE units) of the point drawn at a screen point, and the screen centre
+ * it was projected with. Different points can be drawn at one place (near branch, clamps): each gets its own entry. */
+#define FINE_BITS     8
+#define FINE          (1 << FINE_BITS)    /* view coordinates with fractions: 1/256 view units */
+#define VIEW_SAME     (2 * FINE)          /* the same point, projected by different code */
+#define VIEW_CANDS    4
+
+typedef struct { unsigned int key, frame; int v[3]; short cx, cy; } View;
+static View g_view[DEPTH_SIZE];
+
+static void ViewPut(unsigned int key, const long long *v, int cx, int cy)
+{
+    View *slot = NULL, *e;
+    unsigned int i;
+    for (i = 0; i < DEPTH_PROBES; i++) {
+        unsigned int age;
+        e = &g_view[DepthSlot(key, i)];
+        age = g_frame - e->frame;
+        if (e->key == key && age == 0) {
+            if (llabs(v[0] - e->v[0]) <= VIEW_SAME && llabs(v[1] - e->v[1]) <= VIEW_SAME &&
+                llabs(v[2] - e->v[2]) <= VIEW_SAME && e->cx == cx && e->cy == cy)
+                return;
+        } else if (!slot && (age > 1 || e->key == key))
+            slot = e;
+    }
+    if (!slot)
+        return;
+    slot->key = key;
+    slot->frame = g_frame;
+    for (i = 0; i < 3; i++)
+        slot->v[i] = (int)v[i];
+    slot->cx = (short)cx;
+    slot->cy = (short)cy;
+}
+
+/* The points drawn at "key", this frame's if there are any. */
+static int ViewGet(unsigned int key, const View **found)
+{
+    unsigned int i, age;
+    int n = 0;
+    for (age = 0; !n && age <= 1; age++)
+        for (i = 0; i < DEPTH_PROBES && n < VIEW_CANDS; i++) {
+            const View *e = &g_view[DepthSlot(key, i)];
+            if (e->key == key && g_frame - e->frame == age)
+                found[n++] = e;
+        }
+    return n;
+}
+
 static int Clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 /* Fine camera (see the top). The offsets the game rotates are whole units; "exact" is the offset in 1/4096 units. */
@@ -418,8 +483,6 @@ static int Clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; 
 #define GTE_TR_X      0x00AE5948u       /* the translation added to each rotated vertex */
 #define GTE_TR_Y      0x00AE594Cu
 #define GTE_TR_Z      0x00AE5944u
-#define FINE_BITS     8
-#define FINE          (1 << FINE_BITS)  /* the difference is kept in 1/256 view units (1/8 stepped near the camera) */
 #define FINE_MAX      (8 * FINE)        /* a difference of 8 view units would mean a wrong assumption: not applied */
 
 enum { FINE_SECTOR, FINE_OBJECT, FINE_POINT, FINE_ANTENNA, FINE_SHADOW };
@@ -626,6 +689,13 @@ void __cdecl __attribute__((force_align_arg_pointer)) ProjectionEnd(int set)
         *(volatile int *)SCR_SX = *(volatile int *)CENTRE_X + (int)(g_hx * view[0] / zz);
         *(volatile int *)SCR_SY = *(volatile int *)CENTRE_Y + (int)(g_hy * view[1] / zz);
     }
+    /* Near clipping rebuilds what is nearer than NearPlane from its view coordinates, but finds them by the screen
+     * point, and there points of one line along the view share it: moved by up to 3 subpixels, by their depth */
+    if (g_nearclip && view[2] < (long long)g_znear * FINE) {
+        unsigned int spread = (unsigned int)(view[2] >> FINE_BITS) * 0x9E3779B1u >> 28;
+        *(volatile int *)SCR_SX += spread & 3;
+        *(volatile int *)SCR_SY += spread >> 2;
+    }
     if (!g_persp && point < 0)
         return;
     x = Clamp(*(volatile int *)SCR_SX, -CLAMP_ALL, CLAMP_ALL);
@@ -644,6 +714,12 @@ void __cdecl __attribute__((force_align_arg_pointer)) ProjectionEnd(int set)
     DepthPut(DepthKey(x, y), w);
     if (cx != x || cy != y)                              /* subdivided polygons clamp their points again */
         DepthPut(DepthKey(cx, cy), w);
+    if (g_nearclip) {
+        int centre_x = *(volatile int *)CENTRE_X, centre_y = *(volatile int *)CENTRE_Y;
+        ViewPut(DepthKey(x, y), view, centre_x, centre_y);
+        if (cx != x || cy != y)
+            ViewPut(DepthKey(cx, cy), view, centre_x, centre_y);
+    }
 }
 
 /* Perspective correction: the 3dfx renderer (r_3dfx2.dll, offsets from its base) */
@@ -661,9 +737,9 @@ typedef struct { unsigned short poly, n; int w[16]; } Corrected;
 
 static Corrected g_corr[R3_MAX_POLYS];
 static unsigned int g_ncorr;
-static int g_in3d, g_premultiplied;
+static int g_in3d, g_premultiplied;    /* the polygon being clipped holds u * W, v * W, already inset */
 static unsigned char *g_r3;
-static unsigned int g_hits, g_misses, g_ambiguous;
+static unsigned int g_hits, g_misses, g_ambiguous, g_clipped, g_behind, g_screen;
 /* Texture inset of whole corrected polygons, in 1/16 texel (INI UVShrink). The renderer moves every u, v one texel
  * towards the polygon's centre so bilinear filtering does not pick up the next image in the texture page; half a
  * texel is what the filter needs, and a whole one squeezes small polygons visibly. */
@@ -871,35 +947,323 @@ static void FineCellUV(ClipList *in, const int *w, int ox, int oy)
     }
 }
 
-/* Before the renderer clips a textured polygon: if every vertex has a depth, u and v become u * W, v * W. */
+/* Near clipping (see the top). The renderer's quads arrive as a ring split along vertices 0 and 2. */
+#define NEAR_MAX      8             /* a quad clipped by one plane, with the diagonal's cut: 6 */
+typedef struct { double p[3], a[5]; } Point;       /* view coordinates; u, v, r, g, b */
+
+/* Where the edge from "back" (behind the plane) to "front" crosses it; always that way round, so the polygons on both
+ * sides of an edge cut it at the same point. */
+static Point Cut(const Point *back, const Point *front, double zc)
+{
+    double t = (zc - back->p[2]) / (front->p[2] - back->p[2]);
+    Point c;
+    int i;
+    for (i = 0; i < 3; i++)
+        c.p[i] = back->p[i] + t * (front->p[i] - back->p[i]);
+    for (i = 0; i < 5; i++)
+        c.a[i] = back->a[i] + t * (front->a[i] - back->a[i]);
+    c.p[2] = zc;
+    return c;
+}
+
+/* Which of the points drawn at each vertex's screen point are this polygon's: those closest together (two vertices on
+ * one screen point are two different points). */
+static void ChooseViews(int n, const View *cand[4][VIEW_CANDS], const int *count,
+                        const View **chosen)
+{
+    double best = 1e300;
+    int c, i, j, k, combos = 1;
+    for (i = 0; i < n; i++) {
+        chosen[i] = cand[i][0];
+        combos *= count[i];
+    }
+    for (c = 0; combos > 1 && c < combos; c++) {
+        const View *v[4];
+        double size = 0.0;
+        for (i = 0, k = c; i < n; i++) {
+            v[i] = cand[i][k % count[i]];
+            k /= count[i];
+        }
+        for (i = 0; i < n; i++)
+            for (j = i + 1; j < n; j++) {
+                if (v[i] == v[j] && count[i] > 1)
+                    size += 1e200;
+                for (k = 0; k < 3; k++) {
+                    double d = (double)v[i]->v[k] - v[j]->v[k];
+                    size += d * d;
+                }
+            }
+        if (size < best) {
+            best = size;
+            memcpy(chosen, v, n * sizeof *v);
+        }
+    }
+}
+
+/* The polygon to draw instead of "in", when one of its vertices is not drawn where it belongs; NULL to keep "in".
+ * d0, d1: its vertices at the two ends of the quad's diagonal, -1 if it has none. */
+static ClipList *NearPolygon(const ClipList *in, int ox, int oy, int *d0, int *d1)
+{
+    static int out[NEAR_MAX + 1][8];                  /* the clipper reads one vertex before an empty list */
+    static ClipList list;
+    const View *cand[4][VIEW_CANDS], *view[4];
+    unsigned int key[4];
+    int count[4], front[4], i, j, k, m = 0, first = 0, rebuild = 0, n = in->n, cell;
+    double zc = (double)g_nearclip * FINE, nearest = 1e300, mean[2] = {0.0, 0.0};
+    Point p[4], q[NEAR_MAX];
+
+    if (n < 3)
+        return NULL;
+    for (i = 0; i < n; i++) {
+        const int *v = in->v + i * 8;
+        key[i] = DepthKey(v[0] - ox, v[1] - oy);
+        count[i] = ViewGet(key[i], cand[i]);
+        if (!count[i])
+            return NULL;
+    }
+    ChooseViews(n, cand, count, view);
+    for (i = 0; i < n; i++) {
+        const int *v = in->v + i * 8;
+        for (k = 0; k < 3; k++)
+            p[i].p[k] = view[i]->v[k];
+        for (k = 0; k < 5; k++)
+            p[i].a[k] = v[3 + k];
+        front[i] = p[i].p[2] >= zc;
+        if (!front[i] || p[i].p[2] < (double)g_znear * FINE ||           /* near branch: its W is wrong too */ abs(view[i]->cx + (int)(g_hx * p[i].p[0] / p[i].p[2]) - (v[0] - ox)) > 1 ||
+            abs(view[i]->cy + (int)(g_hy * p[i].p[1] / p[i].p[2]) - (v[1] - oy)) > 1)
+            rebuild = 1;
+    }
+    if (!rebuild)
+        return NULL;
+
+    /* u, v as a whole polygon's: a cell's exact ones, else inset towards the polygon's centre, both before clipping
+     * so that they do not depend on where the plane cuts */
+    cell = g_cells && IsCell(g_prim);
+    if (cell) {
+        const Cell *c = CellSlot(g_prim);
+        for (i = 0; c->fine && i < n; i++) {
+            for (j = 0; j < 4 && CELL_XY(g_prim, j) != key[i]; j++)
+                ;
+            if (j < 4)
+                for (k = 0; k < 2; k++)
+                    p[i].a[k] += c->duv[j][k] / 16.0;
+        }
+    } else
+        for (k = 0; k < 2; k++) {
+            for (i = 0; i < n; i++)
+                mean[k] += p[i].a[k] / n;
+            for (i = 0; i < n; i++)
+                p[i].a[k] += (p[i].a[k] > mean[k] ? -g_shrink : g_shrink) / 16.0;
+        }
+
+    /* Sutherland-Hodgman, starting on an end of a quad's diagonal 0-2 in front of the plane: where the plane crosses
+     * the diagonal the crossing is a vertex (d1), so ScreenClip keeps the two triangles as they were. */
+    if (n == 4 && !front[0] && front[2])
+        first = 2;
+    *d0 = *d1 = -1;
+    for (k = 0; k < n; k++) {
+        i = (first + k) % n;
+        j = (i + 1) % n;
+        if (n == 4 && k == 2 && front[first]) {          /* the other end of the diagonal, or where it is cut */
+            *d0 = 0;
+            *d1 = m;
+            if (!front[i])
+                q[m++] = Cut(&p[i], &p[first], zc);
+        }
+        if (front[i])
+            q[m++] = p[i];
+        if (front[i] != front[j])
+            q[m++] = front[i] ? Cut(&p[j], &p[i], zc) : Cut(&p[i], &p[j], zc);
+    }
+
+    for (i = 0; i < m; i++)
+        if (q[i].p[2] < nearest)
+            nearest = q[i].p[2];
+    for (i = 0; i < m; i++) {
+        int *v = out[i + 1];
+        /* only the ratios of one polygon's W matter: the nearest vertex gets W_ONE, so u * W fits an int32 */
+        int w = (int)(W_ONE * (nearest / q[i].p[2]) + 0.5);
+        if (w < 1) w = 1;
+        v[0] = view[0]->cx + (int)(g_hx * q[i].p[0] / q[i].p[2]) + ox;
+        v[1] = view[0]->cy + (int)(g_hy * q[i].p[1] / q[i].p[2]) + oy;
+        v[2] = w;
+        v[3] = (int)(q[i].a[0] * w);
+        v[4] = (int)(q[i].a[1] * w);
+        for (k = 2; k < 5; k++)
+            v[3 + k] = (int)(q[i].a[k] + 0.5);
+    }
+    list.v = out[1];
+    list.n = (short)m;
+    return &list;
+}
+
+/* Screen clipping (see the top). A corner is a ClipList vertex; "diag": the edge to the next one is the diagonal. */
+typedef struct { double c[8]; int diag; } Corner;
+#define RING_MAX      32            /* a ring of 6 against 4 edges, even a concave one */
+#define BATCH_VERTS   16            /* vertices of a batch polygon */
+static int g_clip[4];               /* the screen rectangle of the 3D: min x, y, max x, y, in ClipList units */
+
+static int ClipEdge(const Corner *in, int n, int axis, int high, double bound, Corner *out)
+{
+    int i, k, m = 0;
+    for (i = 0; i < n; i++) {
+        const Corner *a = &in[i], *b = &in[(i + 1) % n];
+        int ain = high ? a->c[axis] <= bound : a->c[axis] >= bound;
+        int bin = high ? b->c[axis] <= bound : b->c[axis] >= bound;
+        if (ain)
+            out[m++] = *a;
+        if (ain != bin) {       /* always from inside to outside: both triangles cut the diagonal at the same point */
+            const Corner *from = ain ? a : b, *to = ain ? b : a;
+            double t = (bound - from->c[axis]) / (to->c[axis] - from->c[axis]);
+            for (k = 0; k < 8; k++)
+                out[m].c[k] = from->c[k] + t * (to->c[k] - from->c[k]);
+            out[m].c[axis] = bound;
+            out[m].diag = ain ? 0 : a->diag;
+            m++;
+        }
+    }
+    return m;
+}
+
+/* The ring's vertices "from" to "to", clipped to the screen; its closing edge is the diagonal if "diag". */
+static int ClipPiece(const ClipList *in, int from, int to, int diag, Corner *out)
+{
+    Corner tmp[RING_MAX];
+    int i, k, n = 0;
+    for (i = from;; i = (i + 1) % in->n) {
+        for (k = 0; k < 8; k++)
+            out[n].c[k] = in->v[i * 8 + k];
+        out[n++].diag = 0;
+        if (i == to)
+            break;
+    }
+    out[n - 1].diag = diag;
+    n = ClipEdge(out, n, 0, 0, g_clip[0], tmp);
+    n = ClipEdge(tmp, n, 1, 0, g_clip[1], out);
+    n = ClipEdge(out, n, 0, 1, g_clip[2], tmp);
+    return ClipEdge(tmp, n, 1, 1, g_clip[3], out);
+}
+
+static int DiagonalEdge(const Corner *ring, int n)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        if (ring[i].diag)
+            return i;
+    return -1;
+}
+
+/* The polygon "in" clipped to the screen, its two triangles (on either side of the diagonal d0-d1) kept; NULL to leave
+ * it to the renderer (it draws "in" right as it is, or a shape one fan cannot draw). The renderer draws a fan from the
+ * first vertex: with an end of the clipped diagonal first, every triangle of the fan lies in one of the two pieces.
+ * Each of its two clippers hands a polygon that is inside on from its last vertex, so the ring is given to them turned
+ * back by two (a whole quad stays split from vertex 0 to 2 by that turn). */
+static ClipList *ScreenClip(const ClipList *in, int d0, int d1)
+{
+    static int out[BATCH_VERTS + 1][8];               /* the clipper reads one vertex before an empty list */
+    static ClipList list;
+    Corner a[RING_MAX], b[RING_MAX], ring[2 * RING_MAX];
+    int i, j, k, na, nb = 0, m = 0;
+
+    for (i = 0; i < in->n; i++) {
+        const int *v = in->v + i * 8;
+        if (v[0] < g_clip[0] || v[1] < g_clip[1] || v[0] > g_clip[2] || v[1] > g_clip[3])
+            break;
+    }
+    if (i == in->n && (d0 < 0 || (d0 == 0 && in->n == 4)))
+        return NULL;
+    if (d0 < 0)
+        na = ClipPiece(in, 0, in->n - 1, 0, a);
+    else {
+        na = ClipPiece(in, d0, d1, 1, a);
+        nb = ClipPiece(in, d1, d0, 1, b);
+    }
+    if (!na || !nb) {                                 /* one piece on the screen, or none */
+        const Corner *p = na ? a : b;
+        for (j = 0, i = na ? na : nb; j < i; j++)
+            ring[m++] = p[j];
+    } else {
+        i = DiagonalEdge(a, na);
+        k = DiagonalEdge(b, nb);
+        if (i < 0 || k < 0)
+            return NULL;
+        for (j = 0; j < na; j++)                      /* from one end of the diagonal round to the other */
+            ring[m++] = a[(i + 1 + j) % na];
+        for (j = 0; j < nb - 2; j++)                  /* and back through the other piece */
+            ring[m++] = b[(k + 2 + j) % nb];
+    }
+    if (m > BATCH_VERTS)
+        return NULL;
+    if (m < 3)
+        m = 0;
+    for (i = 0; i < m; i++)
+        for (k = 0; k < 8; k++)
+            out[i + 1][k] = (int)floor(ring[(i + 2) % m].c[k] + 0.5);
+    list.v = out[1];
+    list.n = (short)m;
+    return &list;
+}
+
+/* u, v become u * W, v * W, inset by UVShrink/16 towards the whole polygon's centre (the renderer's shrink, before any
+ * clipping so that it does not depend on where the screen cuts). A subdivided cell's are inset already. */
+static void Premultiply(ClipList *in, const int *w)
+{
+    int cell = g_cells && IsCell(g_prim), i, k;
+    for (k = 3; k < 5; k++) {
+        int sum = 0;
+        for (i = 0; i < in->n; i++)
+            sum += in->v[i * 8 + k];
+        for (i = 0; i < in->n; i++) {
+            int *p = in->v + i * 8 + k;
+            int d = cell ? 0 : *p * in->n > sum ? -g_shrink : g_shrink;
+            *p = (int)((long long)(*p * 16 + d) * w[i] / 16);
+        }
+    }
+    for (i = 0; i < in->n; i++)
+        in->v[i * 8 + 2] = w[i];
+}
+
+/* Before the renderer clips a textured polygon: u and v become u * W, v * W (one W for all if a vertex has no depth),
+ * and the polygon is clipped to the screen. */
 void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void *out)
 {
     g_premultiplied = 0;
     if (g_in3d && in->n > 0 && in->n <= 4 && g_ncorr < R3_MAX_POLYS &&
         *(unsigned int *)(g_r3 + R3_BATCH_N) < R3_MAX_POLYS) {
         int ox = *(short *)(g_r3 + R3_OFS_X), oy = *(short *)(g_r3 + R3_OFS_X + 4);
-        int w[4], i, missed = 0, ambiguous = 0;
-        for (i = 0; i < in->n; i++) {
-            int *v = in->v + i * 8;
-            w[i] = DepthGet(DepthKey(v[0] - ox, v[1] - oy));
-            if (w[i] < 0) missed = 1;
-            else if (!w[i]) ambiguous = 1;
-        }
-        if (missed)
-            g_misses++;
-        else if (ambiguous)
-            g_ambiguous++;
-        else {
+        int w[4], i, d0 = -1, d1 = -1, missed = 0, ambiguous = 0;
+        ClipList *poly = g_nearclip ? NearPolygon(in, ox, oy, &d0, &d1) : NULL, *clipped;
+        if (poly) {
+            if (poly->n) g_clipped++;
+            else g_behind++;
+        } else {
             for (i = 0; i < in->n; i++) {
                 int *v = in->v + i * 8;
-                v[2] = w[i];
-                v[3] *= w[i];
-                v[4] *= w[i];
+                w[i] = DepthGet(DepthKey(v[0] - ox, v[1] - oy));
+                if (w[i] < 0) missed = 1;
+                else if (!w[i]) ambiguous = 1;
             }
+            if (missed) g_misses++;
+            else if (ambiguous) g_ambiguous++;
+            else g_hits++;
+            if (missed || ambiguous)                  /* affine: one W */
+                for (i = 0; i < in->n; i++)
+                    w[i] = W_ONE;
+            Premultiply(in, w);
             FineCellUV(in, w, ox, oy);
-            g_premultiplied = 1;
-            g_hits++;
+            poly = in;
+            if (in->n == 4) {                         /* the renderer's two triangles: split from vertex 0 to 2 */
+                d0 = 0;
+                d1 = 2;
+            }
         }
+        g_premultiplied = poly->n > 0;
+        clipped = poly->n ? ScreenClip(poly, d0, d1) : NULL;
+        if (clipped) {
+            poly = clipped;
+            g_screen++;
+        }
+        in = poly;
     }
     ((void (__cdecl *)(ClipList *, void *))(g_r3 + R3_CLIP_Y))(in, out);
 }
@@ -908,15 +1272,15 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
 void PreClipEntry(void);
 __asm__(".text\n\t.globl _PreClipEntry\n_PreClipEntry:\n\tmovl %esi, _g_prim\n\tjmp _PreClip\n");
 
-/* The renderer's UV shrink, on u * W and v * W; the clipped vertices' W are kept for the batch polygon. */
+/* In place of the renderer's UV shrink: a polygon holding u * W, v * W is inset already, and only the clipped
+ * vertices' W are kept for the batch polygon. */
 void __cdecl __attribute__((force_align_arg_pointer)) Shrink(int n)
 {
-    int *v = (int *)(g_r3 + R3_CLIPPED);
+    const int *v = (const int *)(g_r3 + R3_CLIPPED);
     Corrected *c;
-    float u_mean = 0.0f, v_mean = 0.0f;
     int i, cell = g_in3d && g_cells && IsCell(g_prim);
     if (cell) g_ncells++;                                /* its u, v already follow the inset parent */
-    if (!g_premultiplied || n <= 0 || n > 16) {          /* n <= 8 after clipping a quad */
+    if (!g_premultiplied || n <= 0 || n > BATCH_VERTS) {
         if (!cell)
             ((void (__cdecl *)(int))(g_r3 + R3_SHRINK))(n);
         return;
@@ -925,33 +1289,26 @@ void __cdecl __attribute__((force_align_arg_pointer)) Shrink(int n)
     c = &g_corr[g_ncorr++];
     c->poly = (unsigned short)*(unsigned int *)(g_r3 + R3_BATCH_N);
     c->n = (unsigned short)n;
-    for (i = 0; i < n; i++) {
-        int w = v[i * 8 + 2] > 0 ? v[i * 8 + 2] : 1;
-        c->w[i] = w;
-        u_mean += (float)v[i * 8 + 3] / (float)w;
-        v_mean += (float)v[i * 8 + 4] / (float)w;
-    }
-    u_mean /= (float)n;
-    v_mean /= (float)n;
-    for (i = 0; i < n; i++) {
-        int *p = v + i * 8, w = c->w[i];
-        int d = cell ? 0 : (int)((long long)w * g_shrink / 16);
-        p[3] += (float)p[3] / (float)w > u_mean ? -d : d;
-        p[4] += (float)p[4] / (float)w > v_mean ? -d : d;
-    }
+    for (i = 0; i < n; i++)
+        c->w[i] = v[i * 8 + 2] > 0 ? v[i * 8 + 2] : 1;
 }
 
-/* After the walk: the batch polygons hold s = u * W; Glide wants s = u * oow. */
+/* After the walk: the batch polygons hold s = u * W; Glide wants s = u * oow, with oow <= 1. */
 static void FinishPerspective(unsigned char *b)
 {
-    const float scale = 1.0f / (float)W_ONE;
     unsigned int i;
     int j;
     for (i = 0; i < g_ncorr; i++) {
         const Corrected *c = &g_corr[i];
         unsigned char *poly = b + R3_BATCH + c->poly * R3_STRIDE;
+        float scale;
+        int top = 1;
         if (c->poly >= *(unsigned int *)(b + R3_BATCH_N) || *(short *)poly != (short)c->n)
             continue;
+        for (j = 0; j < c->n; j++)
+            if (c->w[j] > top)
+                top = c->w[j];
+        scale = 1.0f / (float)top;
         for (j = 0; j < c->n; j++) {
             unsigned char *gv = poly + 4 + j * R3_VSTRIDE;
             float oow = (float)c->w[j] * scale;
@@ -998,16 +1355,17 @@ static void LogPerspective(void)
     static DWORD since;
     static int lines;
     DWORD now = GetTickCount();
-    if (lines >= 10 || (!since && !(g_hits + g_misses + g_ambiguous)))
+    if (lines >= 10 || (!since && !(g_hits + g_misses + g_ambiguous + g_clipped + g_behind)))
         return;
     if (!since)
         since = now;
     else if (now - since >= 1000) {
         lines++;
         since = now;
-        Log("Perspective correction, second %d: %u polygons corrected, %u missed, %u ambiguous, %u cells", lines,
-            g_hits, g_misses, g_ambiguous, g_ncells);
-        g_hits = g_misses = g_ambiguous = g_ncells = 0;
+        Log("Perspective correction, second %d: %u polygons corrected, %u missed, %u ambiguous, %u cells, "
+            "%u near-clipped, %u behind the near plane, %u screen-clipped", lines, g_hits, g_misses, g_ambiguous,
+            g_ncells, g_clipped, g_behind, g_screen);
+        g_hits = g_misses = g_ambiguous = g_ncells = g_clipped = g_behind = g_screen = 0;
     }
 }
 
@@ -1045,11 +1403,15 @@ void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
     }
     for (i = 0; i < 4; i++) {             /* the clip rectangle is in x + ofs units too */
         old_clip[i] = *clip[i];
-        *clip[i] = (int)floor(old_clip[i] * SUBPIXEL / g_zoom + 0.5);
+        g_clip[i] = (int)floor(old_clip[i] * SUBPIXEL / g_zoom + 0.5);
+        *clip[i] = g_clip[i];
     }
     g_ncorr = 0;
     g_in3d = g_persp && HookRenderer(b);
     g_cells_ready = g_cells && g_in3d;
+    if (g_in3d)                           /* points clipped onto the edges stay inside: passed on unchanged */
+        for (i = 0; i < 4; i++)
+            *clip[i] += i < 2 ? -1 : 1;
     ((void (__cdecl *)(void *))DRAW_OTAG)(ot);
     if (g_in3d) {
         g_in3d = g_premultiplied = 0;
@@ -2065,6 +2427,16 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
                     g_shrink >= 8);
             else
                 Log("Subdivided polygons: code not as expected, cells inset one by one as before");
+            g_nearclip = GetPrivateProfileIntA("BuggyTweaks", "NearClip", 32, g_ini);
+            g_nearclip = g_nearclip <= 0 ? 0 : g_nearclip < 8 ? 8 : g_nearclip > 160 ? 160 : g_nearclip;
+            if (!g_nearclip)
+                Log("Near clipping: off");
+            else if (!g_persp) {
+                g_nearclip = 0;
+                Log("Near clipping: needs the perspective correction, near points stay drawn from NearPlane");
+            } else
+                Log("Near clipping: textured polygons with vertices nearer than NearPlane or clamped are clipped at "
+                    "z %d and projected exactly", g_nearclip);
             if (!finesub)
                 Log("Fine subdivision: off");
             else if (!subpixel)
