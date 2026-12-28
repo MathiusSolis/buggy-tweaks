@@ -89,7 +89,14 @@
  * splitting it, so slopes moved as the car came closer. For drawing only, the grid points and their u, v now lie on
  * the whole polygon's two triangles (the heights the game gives the inner points come from the four corners only, so
  * no detail is lost). Subdividers 0 and 3 also split the cells along the parent's diagonal the other way, which would
- * fold them off those triangles: their vertices are turned by one.
+ * fold them off those triangles: their vertices are turned by one. The cells' colours, which the game makes
+ * bilinearly, become the whole polygon's at the same places (screen-linear, as the renderer takes them), or shading
+ * jumped at the switch.
+ *
+ * Both halves. A ground quad left whole whose one triangle faces away is drawn without it (the game collapses a vertex;
+ * subdividers 1 and 2's callers), but split into cells it is drawn entirely: by the slopes, far quads showed what was
+ * behind them until the car came close. The game itself keeps both halves on one level (0x4A00C0 = 0x67); the mod
+ * takes that path on every level.
  *
  * Near clipping. The points the game draws with its near branch (moved to NearPlane) or clamps to -0x400..0x400 are not
  * where they belong, and their W is wrong, so walls and ground beside and behind the car warped as it moved. The exact
@@ -121,7 +128,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.9.7"
+#define VERSION "0.9.9"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -583,6 +590,8 @@ typedef struct {
     const short *grid;
     int corner[4][3];               /* the parent's vertices, in grid order: points 0, 4, 20, 24 */
     int uv[4][2];                   /* and their u, v, inset, in 1/16 texel */
+    int rgb[4][3];                  /* their colours, up to 128 (the renderer doubles them and stops at 255) */
+    int depth[4];                   /* and view z, as drawn */
     unsigned int xy[GRID_POINTS];   /* where each grid point was drawn (clamped as a cell's) */
     unsigned int drawn;             /* bit per point: xy is set */
 } Subdivision;
@@ -840,10 +849,53 @@ static void AlignCell(unsigned char *prim)
     }
 }
 
+/* The grid point a cell's vertex j was made from, or -1: of the points drawn at its screen point (several when
+ * clamped or collapsed), the one whose u, v the game would give it. */
+static int VertexPoint(const unsigned char *prim, int j)
+{
+    int k, a, d, found = -1, best = 2 * UV_OFF + 1;
+    for (k = 0; k < GRID_POINTS; k++) {
+        if (!(g_sub.drawn >> k & 1) || g_sub.xy[k] != CELL_XY(prim, j))
+            continue;
+        for (a = 0, d = 0; a < 2; a++)
+            d += abs((Interpolate(0, k, g_sub.uv[0][a], g_sub.uv[1][a], g_sub.uv[2][a], g_sub.uv[3][a]) + 8) / 16
+                     - prim[0x0C + j * 0x0C + a] * 16);
+        if (d < best) {
+            best = d;
+            found = k;
+        }
+    }
+    return found;
+}
+
+/* Planar subdivision: the cell's gouraud colours are those of the whole polygon at the same places. The renderer
+ * takes colours linearly across the screen (not with perspective, as u, v), so within each of the two triangles the
+ * corners weigh by their place in 3D times their depth. */
+static void CellColour(unsigned char *prim)
+{
+    int i, j, k, a, w, sum;
+    if (!g_sub.on || !g_planar)
+        return;
+    for (j = 0; j < 4; j++) {
+        k = VertexPoint(prim, j);
+        if (k < 0)
+            continue;
+        w = Interpolate(g_sub.draw, k, g_sub.depth[0], g_sub.depth[1], g_sub.depth[2], g_sub.depth[3]);
+        for (a = 0; a < 3; a++) {
+            int v[4];
+            for (i = 0; i < 4; i++)
+                v[i] = g_sub.rgb[i][a] * g_sub.depth[i];
+            sum = Interpolate(g_sub.draw, k, v[0], v[1], v[2], v[3]);
+            prim[0x04 + j * 0x0C + a] = (unsigned char)((sum + w / 2) / w);
+        }
+    }
+}
+
 /* In place of the subdividers' calls that add a cell to the list. */
 void __cdecl __attribute__((force_align_arg_pointer)) AddCell(void *ot, unsigned char *prim, unsigned int len)
 {
     AlignCell(prim);
+    CellColour(prim);
     if (g_cell_parent) {
         Cell *c = CellSlot(prim);
         c->prim = prim;
@@ -899,8 +951,16 @@ void __cdecl __attribute__((force_align_arg_pointer)) SubBegin(int number, unsig
         g_sub.grid = (const short *)(number < 3 ? GRID_FIELD + ((args[5] - 0x89C180u) >> 2) * 200 : GRID_QUAD);
         for (j = 0; j < 4; j++) {
             const short *v = (const short *)args[arg[j]];
-            for (i = 0; i < 3; i++)
+            const unsigned char *rgb = (const unsigned char *)args[7 + arg[j]];    /* arguments 8 to 11 */
+            const short *r = (const short *)GTE_R;
+            int sum = 0, z, nearest = g_nearclip ? g_nearclip : g_znear;
+            for (i = 0; i < 3; i++) {
                 g_sub.corner[j][i] = v[i];
+                g_sub.rgb[j][i] = rgb[i] < 128 ? rgb[i] : 128;
+                sum += r[g_column[2][i]] * v[i];
+            }
+            z = (sum >> 12) + *(volatile int *)GTE_TR_Z;
+            g_sub.depth[j] = Clamp(z, nearest, 0xFFFF);
         }
         for (a = 0; a < 2; a++) {
             int t[4], sum = 0;
@@ -2292,6 +2352,34 @@ static int PatchSteadyCars(void)
     return 1;
 }
 
+/* At the four places of the two ground callers where a triangle facing away is left out unless the level is 0x67,
+ * "cmp level,0x67; je keep" jumps always. */
+static int PatchBothHalves(void)
+{
+    static const unsigned int at[4] = {0x41189B, 0x411995, 0x412898, 0x4129A3};
+    static const unsigned int keep[4] = {0x411984, 0x411A7E, 0x412992, 0x412A9D};
+    static const unsigned char level[7] = {0x83, 0x3D, 0xC0, 0x00, 0x4A, 0x00, 0x67};
+    int i;
+    for (i = 0; i < 4; i++) {
+        const unsigned char *je = (const unsigned char *)(UINT_PTR)at[i];
+        if (memcmp(je - sizeof level, level, sizeof level) || je[0] != 0x0F || je[1] != 0x84 ||
+            at[i] + 6 + *(const int *)(je + 2) != keep[i])
+            return 0;
+    }
+    for (i = 0; i < 4; i++) {
+        unsigned char code[6] = {0xE9, 0, 0, 0, 0, 0x90};
+        int rel = (int)(keep[i] - (at[i] + 5));
+        DWORD old;
+        if (!VirtualProtect((void *)(UINT_PTR)at[i], sizeof code, PAGE_EXECUTE_READWRITE, &old))
+            return 0;                    /* the patched ones work on their own */
+        memcpy(code + 1, &rel, 4);
+        memcpy((void *)(UINT_PTR)at[i], code, sizeof code);
+        VirtualProtect((void *)(UINT_PTR)at[i], sizeof code, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), (void *)(UINT_PTR)at[i], sizeof code);
+    }
+    return 1;
+}
+
 static int Wanted(const char *key)  /* an on/off key, on by default */
 {
     char v[8];
@@ -2512,8 +2600,15 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             else if (!g_finesub || !g_cells)
                 Log("Planar subdivision: needs fine subdivision and its subdivider hooks, shapes as the game makes them");
             else
-                Log("Planar subdivision: grid points%s on the whole polygon's two triangles", g_persp ? " and u, v" : "");
+                Log("Planar subdivision: grid points%s and colours on the whole polygon's two triangles",
+                    g_persp ? ", u, v" : "");
         }
+        if (!Wanted("BothHalves"))
+            Log("Both halves: off");
+        else if (PatchBothHalves())
+            Log("Both halves: whole ground quads are drawn entirely, as the split ones");
+        else
+            Log("Both halves: ground code not as expected, left as it is");
         if (!Wanted("SteadyCamera"))
             Log("Steady camera: off");
         else if (PatchSteadyCamera())
