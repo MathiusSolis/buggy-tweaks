@@ -39,6 +39,14 @@
  * (1024 * S). H itself (0xAE58E4) keeps 160: the near test and the level of detail read it. All or nothing, and
  * only with the 3dfx renderer (config.dat), the only one whose scale the mod changes.
  *
+ * Perspective-correct texturing (3D). The game maps textures affinely, as the PlayStation did, so they swim on large
+ * polygons near the camera. The depth is lost after projection, so it is recorded there: each of the 164 projections
+ * notes the screen point and W = H / z in a table (also where the point lands after the subdivision path's clamps).
+ * When the 3dfx renderer draws a textured polygon of the 3D lists and every vertex is in the table, its u, v are
+ * multiplied by W before clipping (screen-space interpolation of u * W and W is then perspective-correct), the
+ * renderer's UV shrink is done in the same terms, and after the walk each vertex gets oow = W for Glide. Polygons
+ * with an unknown or ambiguous vertex stay affine. Needs Subpixel and the frame limiter patch (it counts frames).
+ *
  * Start-up hang. The game creates a worker thread (FUN_00491880, start routine 0x491210) and may suspend it
  * (FUN_00491960, SuspendThread) right after. Under Wine a new thread first runs its start-up code holding the DLL
  * loader lock; suspended there, it kept the lock, and the main thread waited for it forever when it created the
@@ -50,7 +58,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.7.2"
+#define VERSION "0.8.0"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -61,6 +69,7 @@
 static char g_ini[MAX_PATH], g_logpath[MAX_PATH];
 static volatile int g_rate = 60;
 static LARGE_INTEGER g_freq;
+static unsigned int g_frame = 2;    /* counts frames: the age of the recorded depths */
 
 static void Log(const char *fmt, ...)
 {
@@ -110,6 +119,7 @@ unsigned int __cdecl __attribute__((force_align_arg_pointer)) Timing(void)
     *(volatile DWORD *)TICK_NOW = tick;
     *(volatile DWORD *)TICK_LAST = tick;
     *(volatile unsigned int *)STEPS_VAR = steps;
+    g_frame++;
     return steps;
 }
 
@@ -288,6 +298,233 @@ static int HookCall(unsigned int site, unsigned int target, const void *to)
 
 static int g_hy = 160 * SUBPIXEL;   /* H * S for the screen y */
 
+/* Perspective correction: the depths of the projected points */
+#define VIEW_Z        0x00AE58C4u
+#define W_ONE         (1 << 20)           /* W of a point at depth H (nearer ones too): u * W fits an int32 */
+#define DEPTH_SIZE    65536u
+#define DEPTH_PROBES  8u
+#define CLAMP_ALL     (0x400 * SUBPIXEL)  /* the projection's clamp */
+
+typedef struct { unsigned int key, w, frame; } Depth;   /* w 0: two depths at one point */
+static Depth g_depth[DEPTH_SIZE];
+
+static unsigned int DepthKey(int x, int y)
+{
+    return (unsigned int)(x & 0xFFFF) | (unsigned int)y << 16;
+}
+
+static unsigned int DepthSlot(unsigned int key, unsigned int probe)
+{
+    return ((key * 0x9E3779B1u >> 16) + probe) & (DEPTH_SIZE - 1);
+}
+
+static void DepthPut(unsigned int key, unsigned int w)
+{
+    Depth *free_slot = NULL, *e;
+    unsigned int i;
+    for (i = 0; i < DEPTH_PROBES; i++) {
+        e = &g_depth[DepthSlot(key, i)];
+        if (g_frame - e->frame > 1) {
+            if (!free_slot) free_slot = e;
+        } else if (e->key == key) {
+            if (e->frame != g_frame)
+                e->w = w;
+            else if (e->w && (w > e->w ? w - e->w : e->w - w) > e->w / 16)
+                e->w = 0;
+            e->frame = g_frame;
+            return;
+        }
+    }
+    if (free_slot) {
+        free_slot->key = key;
+        free_slot->w = w;
+        free_slot->frame = g_frame;
+    }
+}
+
+/* The point's W: 0 ambiguous, -1 not recorded. */
+static int DepthGet(unsigned int key)
+{
+    unsigned int i;
+    for (i = 0; i < DEPTH_PROBES; i++) {
+        const Depth *e = &g_depth[DepthSlot(key, i)];
+        if (e->key == key && g_frame - e->frame <= 1)
+            return (int)e->w;
+    }
+    return -1;
+}
+
+static int Clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+/* Called from every projection once the screen centre is added (integer code only: the game's registers are saved
+ * by the stub, the FPU is not). */
+void __cdecl __attribute__((force_align_arg_pointer)) RecordDepth(void)
+{
+    int x = Clamp(*(volatile int *)SCR_SX, -CLAMP_ALL, CLAMP_ALL);
+    int y = Clamp(*(volatile int *)SCR_SY, -CLAMP_ALL, CLAMP_ALL);
+    int h = *(volatile int *)PROJ_H, z = *(volatile int *)VIEW_Z;
+    int cx = Clamp(x, -160 * SUBPIXEL, 480 * SUBPIXEL), cy = Clamp(y, -160 * SUBPIXEL, 416 * SUBPIXEL);
+    unsigned int w = W_ONE;
+    if (z > h && h > 0)                                  /* else the near branch: not divided by z */
+        w = (unsigned int)(((long long)h * W_ONE) / z);
+    if (!w) w = 1;
+    DepthPut(DepthKey(x, y), w);
+    if (cx != x || cy != y)                              /* subdivided polygons clamp their points again */
+        DepthPut(DepthKey(cx, cy), w);
+}
+
+/* Perspective correction: the 3dfx renderer (r_3dfx2.dll, offsets from its base) */
+#define R3_CLIP_Y     0x6720u       /* cdecl (in, out): clips {int *vertices, int16 count} in y */
+#define R3_SHRINK     0x7350u       /* cdecl (n): moves each u, v of the clipped polygon 1 towards the centre */
+#define R3_CLIPPED    0x59F508u     /* the clipped polygon: int[8] per vertex, x, y, +8 free, u, v, r, g, b */
+#define R3_MAX_POLYS  6000
+#define GV_OOW        0x20u         /* GrVertex: oow, then TMU0's sow, tow, oow */
+#define GV_SOW        0x24u
+#define GV_TOW        0x28u
+#define GV_OOW0       0x2Cu
+
+typedef struct { int *v; short n; } ClipList;
+typedef struct { unsigned short poly, n; int w[16]; } Corrected;
+
+static Corrected g_corr[R3_MAX_POLYS];
+static unsigned int g_ncorr;
+static int g_persp;                 /* bug.exe records the depths */
+static int g_in3d, g_premultiplied;
+static unsigned char *g_r3;
+static unsigned int g_hits, g_misses, g_ambiguous;
+
+/* Before the renderer clips a textured polygon: if every vertex has a depth, u and v become u * W, v * W. */
+void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void *out)
+{
+    g_premultiplied = 0;
+    if (g_in3d && in->n > 0 && in->n <= 4 && g_ncorr < R3_MAX_POLYS &&
+        *(unsigned int *)(g_r3 + R3_BATCH_N) < R3_MAX_POLYS) {
+        int ox = *(short *)(g_r3 + R3_OFS_X), oy = *(short *)(g_r3 + R3_OFS_X + 4);
+        int w[4], i, missed = 0, ambiguous = 0;
+        for (i = 0; i < in->n; i++) {
+            int *v = in->v + i * 8;
+            w[i] = DepthGet(DepthKey(v[0] - ox, v[1] - oy));
+            if (w[i] < 0) missed = 1;
+            else if (!w[i]) ambiguous = 1;
+        }
+        if (missed)
+            g_misses++;
+        else if (ambiguous)
+            g_ambiguous++;
+        else {
+            for (i = 0; i < in->n; i++) {
+                int *v = in->v + i * 8;
+                v[2] = w[i];
+                v[3] *= w[i];
+                v[4] *= w[i];
+            }
+            g_premultiplied = 1;
+            g_hits++;
+        }
+    }
+    ((void (__cdecl *)(ClipList *, void *))(g_r3 + R3_CLIP_Y))(in, out);
+}
+
+/* The renderer's UV shrink, on u * W and v * W; the clipped vertices' W are kept for the batch polygon. */
+void __cdecl __attribute__((force_align_arg_pointer)) Shrink(int n)
+{
+    int *v = (int *)(g_r3 + R3_CLIPPED);
+    Corrected *c;
+    float u_mean = 0.0f, v_mean = 0.0f;
+    int i;
+    if (!g_premultiplied || n <= 0 || n > 16) {          /* n <= 8 after clipping a quad */
+        ((void (__cdecl *)(int))(g_r3 + R3_SHRINK))(n);
+        return;
+    }
+    g_premultiplied = 0;
+    c = &g_corr[g_ncorr++];
+    c->poly = (unsigned short)*(unsigned int *)(g_r3 + R3_BATCH_N);
+    c->n = (unsigned short)n;
+    for (i = 0; i < n; i++) {
+        int w = v[i * 8 + 2] > 0 ? v[i * 8 + 2] : 1;
+        c->w[i] = w;
+        u_mean += (float)v[i * 8 + 3] / (float)w;
+        v_mean += (float)v[i * 8 + 4] / (float)w;
+    }
+    u_mean /= (float)n;
+    v_mean /= (float)n;
+    for (i = 0; i < n; i++) {
+        int *p = v + i * 8, w = c->w[i];
+        p[3] += (float)p[3] / (float)w > u_mean ? -w : w;
+        p[4] += (float)p[4] / (float)w > v_mean ? -w : w;
+    }
+}
+
+/* After the walk: the batch polygons hold s = u * W; Glide wants s = u * oow. */
+static void FinishPerspective(unsigned char *b)
+{
+    const float scale = 1.0f / (float)W_ONE;
+    unsigned int i;
+    int j;
+    for (i = 0; i < g_ncorr; i++) {
+        const Corrected *c = &g_corr[i];
+        unsigned char *poly = b + R3_BATCH + c->poly * R3_STRIDE;
+        if (c->poly >= *(unsigned int *)(b + R3_BATCH_N) || *(short *)poly != (short)c->n)
+            continue;
+        for (j = 0; j < c->n; j++) {
+            unsigned char *gv = poly + 4 + j * R3_VSTRIDE;
+            float oow = (float)c->w[j] * scale;
+            *(float *)(gv + GV_SOW) *= scale;
+            *(float *)(gv + GV_TOW) *= scale;
+            *(float *)(gv + GV_OOW) = oow;
+            *(float *)(gv + GV_OOW0) = oow;
+        }
+    }
+}
+
+/* Hook the renderer, loaded late (and again if it is reloaded). All eight calls or none. */
+static int HookRenderer(unsigned char *b)
+{
+    static const unsigned int clip[4] = {0x1417, 0x195A, 0x1E54, 0x23FD}, shrink[4] = {0x1439, 0x197C, 0x1E76, 0x241F};
+    static unsigned char *refused;
+    unsigned int base = (unsigned int)(UINT_PTR)b, i;
+    g_r3 = b;
+    if (b == refused)
+        return 0;
+    if (base + clip[0] + 5 + *(int *)(b + clip[0] + 1) == (unsigned int)(UINT_PTR)PreClip)
+        return 1;
+    for (i = 0; i < 4; i++)
+        if (b[clip[i]] != 0xE8 || clip[i] + 5 + *(int *)(b + clip[i] + 1) != R3_CLIP_Y ||
+            b[shrink[i]] != 0xE8 || shrink[i] + 5 + *(int *)(b + shrink[i] + 1) != R3_SHRINK)
+            break;
+    if (i == 4)
+        for (i = 0; i < 4; i++)
+            if (!HookCall(base + clip[i], base + R3_CLIP_Y, (const void *)PreClip) ||
+                !HookCall(base + shrink[i], base + R3_SHRINK, (const void *)Shrink))
+                break;
+    if (i != 4) {      /* a half-hooked renderer stays correct: PreClip and Shrink pass through outside g_in3d */
+        refused = b;
+        Log("Perspective correction: r_3dfx2.dll not as expected, textures left affine");
+        return 0;
+    }
+    Log("Perspective correction: 8 calls hooked in r_3dfx2.dll");
+    return 1;
+}
+
+/* For the first 10 seconds of 3D, one line per second. */
+static void LogPerspective(void)
+{
+    static DWORD since;
+    static int lines;
+    DWORD now = GetTickCount();
+    if (lines >= 10 || (!since && !(g_hits + g_misses + g_ambiguous)))
+        return;
+    if (!since)
+        since = now;
+    else if (now - since >= 1000) {
+        lines++;
+        since = now;
+        Log("Perspective correction, second %d: %u polygons corrected, %u missed, %u ambiguous", lines, g_hits,
+            g_misses, g_ambiguous);
+        g_hits = g_misses = g_ambiguous = 0;
+    }
+}
+
 void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
 {
     unsigned char *b = (unsigned char *)GetModuleHandleA("r_3dfx2.dll");
@@ -317,7 +554,14 @@ void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
         old_clip[i] = *clip[i];
         *clip[i] = old_clip[i] * SUBPIXEL;
     }
+    g_ncorr = 0;
+    g_in3d = g_persp && HookRenderer(b);
     ((void (__cdecl *)(void *))DRAW_OTAG)(ot);
+    if (g_in3d) {
+        g_in3d = g_premultiplied = 0;
+        FinishPerspective(b);
+        LogPerspective();
+    }
     for (i = 0; i < 2; i++) {
         *scale[i] = old_scale[i];
         *ofs[i] = old_ofs[i];
@@ -721,10 +965,45 @@ static int PatchSubpixel(int wide, float k)
     return 1;
 }
 
-static int SubpixelWanted(void)
+/* The end of every projection, "mov eax,[CY]; add [SY],eax" (the x add comes just before), calls a stub that does
+ * the same and records the point's depth. The next instruction is a compare: the flags do not matter. */
+static int PatchPerspective(void)
+{
+    static const unsigned char pat[11] = {0xA1, 0xCC, 0x58, 0xAE, 0x00, 0x01, 0x05, 0x04, 0x59, 0xAE, 0x00};
+    unsigned int at[PROJ_SITES], i;
+    unsigned char *stub, *p;
+    int rel;
+    DWORD old;
+    g_bad = NULL;
+    if (!Find("projection end", pat, sizeof pat, -1, PROJ_SITES, at))
+        return 0;
+    stub = p = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!stub || !VirtualProtect((void *)CODE_FIRST, CODE_END - CODE_FIRST, PAGE_EXECUTE_READWRITE, &old)) {
+        g_bad = "code memory";
+        return 0;
+    }
+    memcpy(p, pat, sizeof pat); p += sizeof pat;
+    *p++ = 0x60;                                               /* pushad */
+    *p++ = 0xE8;                                               /* call RecordDepth */
+    rel = (int)((UINT_PTR)RecordDepth - (UINT_PTR)(p + 4));
+    memcpy(p, &rel, 4); p += 4;
+    *p++ = 0x61;                                               /* popad */
+    *p++ = 0xC3;
+    g_npatch = 0;
+    for (i = 0; i < PROJ_SITES; i++)
+        QueueCall(at[i], stub, sizeof pat);
+    for (i = 0; i < g_npatch; i++)
+        memcpy((void *)(UINT_PTR)g_patch[i].at, g_patch[i].bytes, g_patch[i].len);
+    VirtualProtect((void *)CODE_FIRST, CODE_END - CODE_FIRST, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), (void *)CODE_FIRST, CODE_END - CODE_FIRST);
+    FlushInstructionCache(GetCurrentProcess(), stub, 4096);
+    return 1;
+}
+
+static int Wanted(const char *key)  /* an on/off key, on by default */
 {
     char v[8];
-    GetPrivateProfileStringA("BuggyTweaks", "Subpixel", "on", v, sizeof v, g_ini);
+    GetPrivateProfileStringA("BuggyTweaks", key, "on", v, sizeof v, g_ini);
     return lstrcmpiA(v, "off") != 0;
 }
 
@@ -808,7 +1087,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         char *s;
-        int wide;
+        int wide, limiter, subpixel = 0;
         DisableThreadLibraryCalls(inst);
         GetModuleFileNameA(inst, g_ini, sizeof g_ini);
         s = strrchr(g_ini, '.'); if (s) strcpy(s, ".ini");
@@ -818,7 +1097,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         QueryPerformanceFrequency(&g_freq);
         timeBeginPeriod(1);
         ReadIni();
-        if (PatchLimiter())
+        limiter = PatchLimiter();
+        if (limiter)
             Log("Game speed: %d logic steps per second, one frame per step", g_rate);
         else
             Log("Frame limiter not as expected (another version of bug.exe?): game speed left as it is");
@@ -838,15 +1118,23 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         case -1: Log("Wide screen: 4:3 or narrower desktop, 3D left as it is"); break;
         default: Log("Wide screen: projection code not as expected, 3D left as it is");
         }
-        if (!SubpixelWanted())
+        if (!Wanted("Subpixel"))
             Log("Subpixel precision: off");
         else if (!Renderer3dfx())
             Log("Subpixel precision: needs the 3dfx renderer (config.dat), 3D left as it is");
-        else if (PatchSubpixel(wide == 1, wide == 1 ? g_k : 1.0f))
+        else if ((subpixel = PatchSubpixel(wide == 1, wide == 1 ? g_k : 1.0f)) != 0)
             Log("Subpixel precision: 3D screen coordinates x%d (H %d for x, %d for y), %u patches", SUBPIXEL, g_hx,
                 g_hy, g_npatch);
         else
             Log("Subpixel precision: %s not as expected, nothing of it applied", g_bad);
+        if (!Wanted("PerspectiveCorrect"))
+            Log("Perspective correction: off");
+        else if (!subpixel || !limiter)
+            Log("Perspective correction: needs subpixel precision and the frame limiter patch, textures left affine");
+        else if ((g_persp = PatchPerspective()) != 0)
+            Log("Perspective correction: depth recorded at %d projections", PROJ_SITES);
+        else
+            Log("Perspective correction: %s not as expected, textures left affine", g_bad);
         if (PatchWorker())
             Log("Start-up: worker thread suspended only after its start-up (no hang)");
         else
