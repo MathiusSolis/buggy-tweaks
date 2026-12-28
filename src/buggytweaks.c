@@ -152,14 +152,20 @@
  * affine for a frame (textures flickered), or a near corner of a slanted one took the depth behind it (a smeared
  * texture and a hole for one frame). The game projects a polygon's vertices and then adds it to its list (FUN_00407EC9),
  * so the mod notes at that moment how many projections there have been, and each vertex is looked up among the last ones
- * before it; only a vertex not found there is looked up by its screen point alone. */
+ * before it; only a vertex not found there is looked up by its screen point alone.
+ *
+ * Depth draws. The second, depth-only draw of an opaque polygon (see Depth buffer) makes dgVoodoo end its batch and
+ * change state twice for each polygon. Its only effect is on the depth test of polygons drawn later, so it is left
+ * out where no later one could fail against it: none that overlaps it on screen is farther by more than the tolerance
+ * anywhere (decided from the whole batch before its first draw). The picture is the same (INI DepthSkip). */
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <math.h>
+#include <x86intrin.h>
 
-#define VERSION "0.10.12"
+#define VERSION "0.10.13"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -182,6 +188,126 @@ static void Log(const char *fmt, ...)
     fclose(f);
 }
 
+/* TEMP lines are kept in memory and written once a second (from Timing), so that logging does not stall frames. */
+#define TLOG_SIZE     (1 << 18)
+static char g_tlog[TLOG_SIZE];
+static unsigned int g_tlen;
+static int g_tbuffered;             /* Timing runs, so the buffer gets written */
+
+static void TFlush(void)
+{
+    FILE *f;
+    if (!g_tlen) return;
+    f = fopen(g_logpath, "a");
+    if (f) {
+        fwrite(g_tlog, 1, g_tlen, f);
+        fclose(f);
+    }
+    g_tlen = 0;
+}
+
+static void TLog(const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+    if (g_tlen + 2048 > TLOG_SIZE)
+        TFlush();
+    va_start(ap, fmt); n = vsnprintf(g_tlog + g_tlen, TLOG_SIZE - g_tlen - 1, fmt, ap); va_end(ap);
+    if (n < 0) return;
+    g_tlen += (unsigned int)n < TLOG_SIZE - g_tlen - 2 ? (unsigned int)n : TLOG_SIZE - g_tlen - 2;
+    g_tlog[g_tlen++] = '\n';
+    if (!g_tbuffered)
+        TFlush();
+}
+
+/* TEMP profiler (INI Profile = 1): the time the mod's work takes in each frame, in processor time stamps (read in a
+ * few nanoseconds, integer only), turned into ms with QueryPerformanceCounter over the same frame. A line for each
+ * frame longer than PROF_SLOW_MS, and one summary a second. Sections are inclusive: "walk" holds preclip, which holds
+ * near, screen and own. */
+#define PROF_SLOW_MS  17.5
+enum { P_DRAW3D, P_WALK, P_PRECLIP, P_NEAR, P_SCREEN, P_OWN, P_FINISH, P_PROJ, P_RECORD, P_SUB, P_FINE, P_CAM, P_CARS,
+       P_BATCH, P_ZPLAN, P_ZPASS, P_ZCLEAR, P_N };
+enum { C_POLYS, C_PROJ, C_NEAR, C_SCREEN, C_CELLS, C_ZDRAW, C_ZWRITE, C_ZSKIP, C_N };
+static const char *const g_pname[P_N] = {"draw3d", "walk", "preclip", "near", "screen", "own", "finish", "proj",
+                                         "record", "sub", "fine", "cam", "cars", "batch", "zplan", "zpass", "zclear"};
+static const char *const g_cname[C_N] = {"polys", "proj", "near", "screen", "cells", "ztest", "zwrite", "zskip"};
+static int g_profile;
+static unsigned long long g_pt[P_N];
+static unsigned int g_pc[C_N];
+
+static inline unsigned long long PStart(void) { return g_profile ? __rdtsc() : 0; }
+static inline void PEnd(int id, unsigned long long since) { if (g_profile) g_pt[id] += __rdtsc() - since; }
+static inline void PCount(int id) { if (g_profile) g_pc[id]++; }
+
+static int PText(char *text, int size, const double *ms, const double *count)
+{
+    int i, at = 0;
+    for (i = 0; i < P_N && at < size; i++)
+        at += snprintf(text + at, size - at, " %s %.2f", g_pname[i], ms[i]);
+    for (i = 0; i < C_N && at < size; i++)
+        at += snprintf(text + at, size - at, " %s %.0f", g_cname[i], count[i]);
+    return at;
+}
+
+/* Called by Timing as it returns: "entered" is when the game asked for the frame's steps. */
+static void ProfileFrame(LONGLONG entered, unsigned int steps)
+{
+    static LONGLONG last, second;
+    static unsigned long long last_tsc;
+    static unsigned int frames, slow;
+    static double sum_frame, max_frame, sum_busy, max_busy, sum[P_N], max[P_N], csum[C_N], cmax[C_N];
+    LARGE_INTEGER now;
+    unsigned long long tsc = __rdtsc();
+    char text[1024];
+    int i;
+    QueryPerformanceCounter(&now);
+    if (last && tsc > last_tsc) {
+        double frame = (now.QuadPart - last) * 1000.0 / g_freq.QuadPart;
+        double busy = (entered - last) * 1000.0 / g_freq.QuadPart;
+        double per_tick = frame / (double)(tsc - last_tsc), ms[P_N], count[C_N];
+        for (i = 0; i < P_N; i++) {
+            ms[i] = (double)g_pt[i] * per_tick;
+            sum[i] += ms[i];
+            if (ms[i] > max[i]) max[i] = ms[i];
+        }
+        for (i = 0; i < C_N; i++) {
+            count[i] = g_pc[i];
+            csum[i] += count[i];
+            if (count[i] > cmax[i]) cmax[i] = count[i];
+        }
+        frames++;
+        sum_frame += frame;
+        sum_busy += busy;
+        if (frame > max_frame) max_frame = frame;
+        if (busy > max_busy) max_busy = busy;
+        if (frame > PROF_SLOW_MS) {
+            slow++;
+            PText(text, sizeof text, ms, count);
+            TLog("TEMP slow t %lu frame %.2f busy %.2f steps %u |%s", (unsigned long)GetTickCount(), frame, busy,
+                 steps, text);
+        }
+        if (now.QuadPart - second >= g_freq.QuadPart) {
+            for (i = 0; i < P_N; i++) sum[i] /= frames;
+            for (i = 0; i < C_N; i++) csum[i] /= frames;
+            PText(text, sizeof text, sum, csum);
+            TLog("TEMP second t %lu frames %u slow %u frame %.2f busy %.2f | avg%s", (unsigned long)GetTickCount(),
+                 frames, slow, sum_frame / frames, sum_busy / frames, text);
+            PText(text, sizeof text, max, cmax);
+            TLog("TEMP second max frame %.2f busy %.2f |%s", max_frame, max_busy, text);
+            frames = slow = 0;
+            sum_frame = max_frame = sum_busy = max_busy = 0.0;
+            memset(sum, 0, sizeof sum); memset(max, 0, sizeof max);
+            memset(csum, 0, sizeof csum); memset(cmax, 0, sizeof cmax);
+            second = now.QuadPart;
+        }
+    } else
+        second = now.QuadPart;
+    memset(g_pt, 0, sizeof g_pt);
+    memset(g_pc, 0, sizeof g_pc);
+    last = now.QuadPart;
+    last_tsc = tsc;
+}
+
 static void ReadIni(void)
 {
     int r = GetPrivateProfileIntA("BuggyTweaks", "LogicRate", 60, g_ini);
@@ -198,8 +324,17 @@ unsigned int __cdecl __attribute__((force_align_arg_pointer)) Timing(void)
     LONGLONG step = g_freq.QuadPart / g_rate, due;
     unsigned int steps;
     DWORD tick;
+    static DWORD flushed;
+    LONGLONG entered;
 
     QueryPerformanceCounter(&now);
+    entered = now.QuadPart;
+    g_tbuffered = 1;
+    if (g_tlen && GetTickCount() - flushed >= 1000) {      /* before the wait, which absorbs it */
+        flushed = GetTickCount();
+        TFlush();
+        QueryPerformanceCounter(&now);
+    }
     if (!last)
         last = now.QuadPart - step;
     for (;;) {
@@ -221,6 +356,8 @@ unsigned int __cdecl __attribute__((force_align_arg_pointer)) Timing(void)
     *(volatile DWORD *)TICK_LAST = tick;
     *(volatile unsigned int *)STEPS_VAR = steps;
     g_frame++;
+    if (g_profile)
+        ProfileFrame(entered, steps);
     return steps;
 }
 
@@ -229,6 +366,7 @@ unsigned int __cdecl __attribute__((force_align_arg_pointer)) Timing(void)
 
 static void WINAPI QuickExit(UINT code)
 {
+    TFlush();
     Log("Quit (code %u): process ended without unloading the DLLs", code);
     TerminateProcess(GetCurrentProcess(), code);
 }
@@ -583,6 +721,8 @@ unsigned int __cdecl __attribute__((force_align_arg_pointer)) AddPrim(unsigned i
     return next;
 }
 
+static int g_diag;                  /* INI Diagnostics: the TEMP counters and their lines below */
+
 /* TEMP diagnostic, drawing unchanged: how the textured polygons of the cars are drawn. The points projected while a
  * car is drawn are noted, so its polygons are known again in the renderer. Needs SteadyCars (its draw hooks). */
 #define CAR_POINTS    16384u
@@ -677,7 +817,10 @@ void __cdecl __attribute__((force_align_arg_pointer)) FineRotate(const int *in, 
     unsigned int k;
     int i, j, d[3];
 
+    unsigned long long began;
+
     ((void (__cdecl *)(const int *, int *))GTE_ROTATE)(in, out);
+    began = PStart();
     g_fine = 0;
     for (k = 0; k < 9 && g_fine_site[k].at + 5 != ret; k++)
         ;
@@ -712,8 +855,10 @@ void __cdecl __attribute__((force_align_arg_pointer)) FineRotate(const int *in, 
         for (j = 0; j < 3; j++)
             sum += ((const short *)GTE_R)[g_column[i][j]] * exact[j];
         fine = ((sum + (1 << (23 - FINE_BITS))) >> (24 - FINE_BITS)) - (long long)out[i] * FINE;
-        if (fine > FINE_MAX || fine < -FINE_MAX)
+        if (fine > FINE_MAX || fine < -FINE_MAX) {
+            PEnd(P_FINE, began);
             return;
+        }
         d[i] = (int)fine;
     }
     for (i = 0; i < 3; i++) {
@@ -721,6 +866,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) FineRotate(const int *in, 
         g_fine_d[i] = d[i];
     }
     g_fine = 1;
+    PEnd(P_FINE, began);
 }
 
 /* The rotation's call: FineRotate also gets the caller's frame and where it was called from. */
@@ -840,9 +986,13 @@ void __cdecl __attribute__((force_align_arg_pointer)) ProjectionEnd(int set)
     long long view[3], zz;
     int x, y, cx, cy, i, exact, point = -1;
     unsigned int w = W_ONE;
+    unsigned long long began = PStart(), part;
+    PCount(C_PROJ);
     for (i = 0; i < 3; i++)
         view[i] = (long long)*(volatile int *)(VIEW_X + i * 4) * FINE;
+    part = PStart();
     exact = g_finesub && set >= 0 && ExactView(set, view, &point);
+    PEnd(P_SUB, part);
     if (fine)
         for (i = 0; i < 3; i++)
             view[i] += g_fine_d[i];
@@ -860,8 +1010,10 @@ void __cdecl __attribute__((force_align_arg_pointer)) ProjectionEnd(int set)
         *(volatile int *)SCR_SX += spread & 3;
         *(volatile int *)SCR_SY += spread >> 2;
     }
-    if (!g_persp && point < 0)
+    if (!g_persp && point < 0) {
+        PEnd(P_PROJ, began);
         return;
+    }
     x = Clamp(*(volatile int *)SCR_SX, -CLAMP_ALL, CLAMP_ALL);
     y = Clamp(*(volatile int *)SCR_SY, -CLAMP_ALL, CLAMP_ALL);
     cx = Clamp(x, g_cell_lo, g_cell_hi_x);
@@ -870,9 +1022,12 @@ void __cdecl __attribute__((force_align_arg_pointer)) ProjectionEnd(int set)
         g_sub.xy[point] = DepthKey(cx, cy);
         g_sub.drawn |= 1u << point;
     }
-    if (!g_persp)
+    if (!g_persp) {
+        PEnd(P_PROJ, began);
         return;
-    if (g_cardraw)
+    }
+    part = PStart();
+    if (g_cardraw && g_diag)
         CarPointPut(DepthKey(x, y));
     if (h > 0 && zz > 0)
         w = (unsigned int)(((long long)h * W_ONE * FINE) / zz);
@@ -887,6 +1042,8 @@ void __cdecl __attribute__((force_align_arg_pointer)) ProjectionEnd(int set)
         if (cx != x || cy != y)
             ViewPut(DepthKey(cx, cy), view, centre_x, centre_y);
     }
+    PEnd(P_RECORD, part);
+    PEnd(P_PROJ, began);
 }
 
 /* Perspective correction: the 3dfx renderer (r_3dfx2.dll, offsets from its base) */
@@ -1056,6 +1213,8 @@ static void CellColour(unsigned char *prim)
 /* In place of the subdividers' calls that add a cell to the list. */
 void __cdecl __attribute__((force_align_arg_pointer)) AddCell(void *ot, unsigned char *prim, unsigned int len)
 {
+    unsigned long long began = PStart();
+    PCount(C_CELLS);
     AlignCell(prim);
     CellColour(prim);
     if (g_cell_parent) {
@@ -1064,6 +1223,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) AddCell(void *ot, unsigned
         CellPoints(prim, c->xy);
         CellUV(c, prim);
     }
+    PEnd(P_SUB, began);
     ((void (__cdecl *)(void *, void *, unsigned int))ADD_PRIM)(ot, prim, len);
 }
 
@@ -1107,6 +1267,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) SubBegin(int number, unsig
     static const unsigned char arg[4] = {2, 3, 0, 1};     /* the arguments of grid points 0, 4, 20, 24 */
     const unsigned int *uv = (const unsigned int *)args[11];
     int i, j, a;
+    unsigned long long began = PStart();
     g_sub.on = 0;
     g_sub.drawn = 0;
     if (g_finesub) {
@@ -1140,6 +1301,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) SubBegin(int number, unsig
         g_sub.on = 1;
     }
     args[11] = (unsigned int)(UINT_PTR)InsetParent(uv);
+    PEnd(P_SUB, began);
 }
 
 void __cdecl __attribute__((force_align_arg_pointer)) SubEnd(void)
@@ -1583,7 +1745,7 @@ static void LogMissed(const ClipList *in, int ox, int oy, int missed, int site)
         at += snprintf(text + at, sizeof text - at, " (%d,%d uv %d,%d%s)", v[0] - ox, v[1] - oy, v[3], v[4],
                        missed >> i & 1 ? " ?" : "");
     }
-    Log("Missed: call %#x, primitive code %#x:%s", site, g_prim ? g_prim[7] : 0, text);
+    TLog("Missed: call %#x, primitive code %#x:%s", site, g_prim ? g_prim[7] : 0, text);
 }
 
 /* W of a point drawn by the near branch (at NearPlane, not at its depth): such polygons get no depth. */
@@ -1597,6 +1759,7 @@ static int NearBranchW(void)
 void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void *out)
 {
     unsigned int site = (const unsigned char *)__builtin_return_address(0) - 5 - g_r3;
+    unsigned long long began = PStart(), part;
     g_premultiplied = 0;
     g_zk = 0.0;
     g_exact.n = g_carpoly = 0;
@@ -1606,17 +1769,24 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
         int w[4] = {0}, seen[4], i, d0 = -1, d1 = -1, missed = 0, ambiguous = 0, known = 0;
         const Record *own[4] = {0};
         ClipList *poly, *clipped;
-        int car = 1;                                  /* TEMP diagnostic */
+        int car = g_diag;                             /* TEMP diagnostic */
         for (i = 0; car && i < in->n; i++)
             car = CarPoint(DepthKey(in->v[i * 8] - ox, in->v[i * 8 + 1] - oy));
         if (car)
             g_carlog.export[site == 0x1417 ? 0 : site == 0x195A ? 1 : site == 0x1E54 ? 2 : 3]++;
+        part = PStart();
         for (i = 0; i < in->n; i++) {
             own[i] = OwnRecord(g_prim, DepthKey(in->v[i * 8] - ox, in->v[i * 8 + 1] - oy));
-            CountOwn(own[i], DepthKey(in->v[i * 8] - ox, in->v[i * 8 + 1] - oy));
+            if (g_diag)
+                CountOwn(own[i], DepthKey(in->v[i * 8] - ox, in->v[i * 8 + 1] - oy));
         }
+        PEnd(P_OWN, part);
         g_carpoly = g_exactcars && AddedByCar(g_prim);
+        part = PStart();
         poly = g_nearclip ? NearPolygon(in, own, ox, oy, &d0, &d1, seen, &known) : NULL;
+        PEnd(P_NEAR, part);
+        if (poly)
+            PCount(C_NEAR);
         if (poly) {
             g_carlog.rebuilt += car;
             if (poly->n) g_clipped++;
@@ -1687,13 +1857,17 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
             }
         }
         g_premultiplied = poly->n > 0;
+        part = PStart();
         clipped = poly->n ? ScreenClip(poly, d0, d1) : NULL;
+        PEnd(P_SCREEN, part);
         if (clipped) {
             poly = clipped;
             g_screen++;
+            PCount(C_SCREEN);
         }
         in = poly;
     }
+    PEnd(P_PRECLIP, began);
     ((void (__cdecl *)(ClipList *, void *))(g_r3 + R3_CLIP_Y))(in, out);
 }
 
@@ -1738,6 +1912,7 @@ static int g_zon, g_zfunc, g_zmask;               /* the depth buffer is on, and
 /* Before the renderer clips an untextured polygon: each vertex's W rides through the clippers in its free field. */
 void __cdecl __attribute__((force_align_arg_pointer)) PreClipPlain(ClipList *in, void *out)
 {
+    unsigned long long began = PStart();
     g_zk = 0.0;
     if (g_in3d && in->n > 0 && in->n <= 4) {
         int ox = *(short *)(g_r3 + R3_OFS_X), oy = *(short *)(g_r3 + R3_OFS_X + 4);
@@ -1747,7 +1922,8 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClipPlain(ClipList *in,
             unsigned int key = DepthKey(v[0] - ox, v[1] - oy);
             const Record *own = OwnRecord(g_prim, key);
             int w = own ? (int)own->w : DepthGet(key);
-            CountOwn(own, key);
+            if (g_diag)
+                CountOwn(own, key);
             if (w <= 0 || w >= wnear)
                 break;
             v[2] = w;
@@ -1755,6 +1931,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClipPlain(ClipList *in,
         if (i == in->n)
             g_zk = 1.0;
     }
+    PEnd(P_PRECLIP, began);
     ((void (__cdecl *)(ClipList *, void *))(g_r3 + R3_CLIP_Y))(in, out);
 }
 
@@ -1793,6 +1970,138 @@ static void DepthState(int func, int mask)
         GR(Gr1, R3_GR_DEPTHMASK)(g_zmask = mask);
 }
 
+/* Depth draws (see the top). Before a batch's first draw: which opaque polygons must write their depth. Polygon i
+ * must if a later one, j, could be rejected by it: they overlap on screen with area and somewhere i's depth can be
+ * more than DEPTH_TOLERANCE times j's. The batch is walked from its last polygon to its first, the later ones filed by
+ * screen tiles. The renderer draws the batch in order (its loop at 0x5037). */
+#define ZT_SHIFT      6                 /* tiles of 64 pixels */
+#define ZT_W          128
+#define ZT_H          64
+#define ZT_NODES      65536
+#define ZT_FULL       (-2)              /* a tile with more polygons than there are nodes: assume the worst */
+/* depths are interpolated and rounded: a margin of 0.2% and one step of the 16-bit buffer */
+#define ZT_HIDES(hi, lo) ((hi) * 1.002f + 1.0f > (lo) * DEPTH_TOLERANCE)
+
+typedef struct { float x0, y0, x1, y1, lo, hi; } ZBox;
+static int g_zskip;                     /* INI DepthSkip */
+static int g_zplanned;                  /* g_zwrite is this batch's */
+static unsigned char g_zwrite[R3_MAX_POLYS];
+static ZBox g_zbox[R3_MAX_POLYS];
+static int g_zhead[ZT_H][ZT_W];
+static float g_ztlo[ZT_H][ZT_W];        /* the farthest depth filed in the tile */
+static struct { int poly, next; } g_znode[ZT_NODES];
+
+/* 1 if the two polygons share no area: their vertices lie apart along the normal of one of their edges. Positions are
+ * the snapped ones (1/16 pixel), so the products are exact. */
+static int Apart(const unsigned char *a, int na, const unsigned char *b, int nb)
+{
+    int side, e, i;
+    for (side = 0; side < 2; side++) {
+        const unsigned char *p = side ? b : a;
+        int n = side ? nb : na;
+        for (e = 0; e < n; e++) {
+            const float *u = (const float *)(p + e * R3_VSTRIDE);
+            const float *v = (const float *)(p + (e + 1) % n * R3_VSTRIDE);
+            double nx = (double)u[1] - v[1], ny = (double)v[0] - u[0];
+            double a0 = 1e300, a1 = -1e300, b0 = 1e300, b1 = -1e300;
+            if (nx == 0.0 && ny == 0.0)
+                continue;
+            for (i = 0; i < na; i++) {
+                const float *q = (const float *)(a + i * R3_VSTRIDE);
+                double d = nx * q[0] + ny * q[1];
+                if (d < a0) a0 = d;
+                if (d > a1) a1 = d;
+            }
+            for (i = 0; i < nb; i++) {
+                const float *q = (const float *)(b + i * R3_VSTRIDE);
+                double d = nx * q[0] + ny * q[1];
+                if (d < b0) b0 = d;
+                if (d > b1) b1 = d;
+            }
+            if (a1 <= b0 || b1 <= a0)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static int ZTile(float v, int count)
+{
+    int t = (int)v >> ZT_SHIFT;
+    return t < 0 ? 0 : t >= count ? count - 1 : t;
+}
+
+static void DepthPlan(const unsigned char *batch, const int *abr, unsigned int count)
+{
+    int i, j, k, x, y, nodes = 0;
+    for (y = 0; y < ZT_H; y++)
+        for (x = 0; x < ZT_W; x++) {
+            g_zhead[y][x] = -1;
+            g_ztlo[y][x] = 1e30f;
+        }
+    for (i = (int)count - 1; i >= 0; i--) {
+        const unsigned char *v = batch + i * R3_STRIDE + 4;
+        int n = g_zn[i], tx0, ty0, tx1, ty1, need = 0;
+        ZBox *b = &g_zbox[i];
+        g_zwrite[i] = 1;
+        if (!n)
+            continue;
+        b->x0 = b->y0 = b->lo = 1e30f;
+        b->x1 = b->y1 = b->hi = -1e30f;
+        for (k = 0; k < n; k++) {
+            float px = *(const float *)(v + k * R3_VSTRIDE) - R3_BIAS;
+            float py = *(const float *)(v + k * R3_VSTRIDE + 4) - R3_BIAS;
+            float z = g_ooz[i][k];
+            if (px < b->x0) b->x0 = px;
+            if (px > b->x1) b->x1 = px;
+            if (py < b->y0) b->y0 = py;
+            if (py > b->y1) b->y1 = py;
+            if (z < b->lo) b->lo = z;
+            if (z > b->hi) b->hi = z;
+        }
+        if (n < 3) {                                 /* a line covers pixels though its box has no area */
+            b->x0 -= 2.0f; b->y0 -= 2.0f; b->x1 += 2.0f; b->y1 += 2.0f;
+        }
+        tx0 = ZTile(b->x0, ZT_W); tx1 = ZTile(b->x1, ZT_W);
+        ty0 = ZTile(b->y0, ZT_H); ty1 = ZTile(b->y1, ZT_H);
+        if (!abr[i] && !(*(const float *)(v + GV_A) < 254.0f)) {         /* opaque: does anything need its depth? */
+            for (y = ty0; y <= ty1 && !need; y++)
+                for (x = tx0; x <= tx1 && !need; x++) {
+                    if (g_zhead[y][x] == ZT_FULL) {
+                        need = 1;
+                        break;
+                    }
+                    if (!ZT_HIDES(b->hi, g_ztlo[y][x]))
+                        continue;
+                    for (k = g_zhead[y][x]; k >= 0 && !need; k = g_znode[k].next) {
+                        const ZBox *o;
+                        j = g_znode[k].poly;
+                        o = &g_zbox[j];
+                        need = ZT_HIDES(b->hi, o->lo) && b->x0 < o->x1 && o->x0 < b->x1 && b->y0 < o->y1 &&
+                               o->y0 < b->y1 &&
+                               (n < 3 || g_zn[j] < 3 || !Apart(v, n, batch + j * R3_STRIDE + 4, g_zn[j]));
+                    }
+                }
+            g_zwrite[i] = (unsigned char)need;
+        }
+        for (y = ty0; y <= ty1; y++)
+            for (x = tx0; x <= tx1; x++) {
+                if (b->lo < g_ztlo[y][x])
+                    g_ztlo[y][x] = b->lo;
+                if (g_zhead[y][x] == ZT_FULL)
+                    continue;
+                if (nodes == ZT_NODES) {
+                    g_zhead[y][x] = ZT_FULL;
+                    g_ztlo[y][x] = 0.0f;
+                    continue;
+                }
+                g_znode[nodes].poly = i;
+                g_znode[nodes].next = g_zhead[y][x];
+                g_zhead[y][x] = nodes++;
+            }
+    }
+}
+
 /* The first polygon of a batch that has depths: the buffer is cleared to farthest, the colour left as it is. */
 static void DepthStart(void)
 {
@@ -1803,7 +2112,10 @@ static void DepthStart(void)
     GR(Gr2, R3_GR_COLORMASK)(0, 0);
     GR(Gr3, R3_GR_CLEAR)(0, 0, 0);
     GR(Gr2, R3_GR_COLORMASK)(1, 0);
+    GR(Gr1, R3_GR_ALPHAREF)(0);                              /* for the depth draws */
 }
+
+static unsigned long long g_batch_began;
 
 static void DrawBatch(unsigned char *v, int n, int line)
 {
@@ -1823,30 +2135,48 @@ static void SetOoz(unsigned char *v, const float *ooz, int n, float scale)
 static void DrawWithDepth(unsigned char *v, int n, int line)
 {
     unsigned int at = (unsigned int)(v - (g_r3 + R3_BATCH + 4)) / R3_STRIDE;
+    unsigned long long began;
     if (!g_zany) {
         DrawBatch(v, n, line);
         return;
     }
-    if (!g_zon)
+    if (!g_zon) {
+        unsigned int count = *(unsigned int *)(g_r3 + R3_BATCH_N);
+        g_batch_began = began = PStart();
         DepthStart();
+        PEnd(P_ZCLEAR, began);
+        g_zplanned = g_zskip && count <= R3_MAX_POLYS;
+        if (g_zplanned) {
+            began = PStart();
+            DepthPlan(g_r3 + R3_BATCH, (const int *)(g_r3 + R3_BATCH_ABR), count);
+            PEnd(P_ZPLAN, began);
+        }
+    }
     if (at >= R3_MAX_POLYS || g_zn[at] != n) {
         DepthState(GR_ALWAYS, 0);
         DrawBatch(v, n, line);
         return;
     }
+    PCount(C_ZDRAW);
     SetOoz(v, g_ooz[at], n, DEPTH_TOLERANCE);
     DepthState(GR_GEQUAL, 0);
     DrawBatch(v, n, line);
     if (((const int *)(g_r3 + R3_BATCH_ABR))[at] || *(const float *)(v + GV_A) < 254.0f)
         return;                                              /* semi-transparent: tested only */
+    if (g_zplanned && !g_zwrite[at]) {
+        PCount(C_ZSKIP);
+        return;                                              /* nothing drawn later can fail against it */
+    }
+    PCount(C_ZWRITE);
+    began = PStart();
     SetOoz(v, g_ooz[at], n, 1.0f);
     DepthState(GR_GEQUAL, 1);
     GR(Gr2, R3_GR_COLORMASK)(0, 0);
-    GR(Gr1, R3_GR_ALPHAREF)(0);
     GR(Gr1, R3_GR_ALPHATEST)(GR_GREATER);                    /* invisible texels write no depth */
     DrawBatch(v, n, line);
     GR(Gr1, R3_GR_ALPHATEST)(GR_ALWAYS);
     GR(Gr2, R3_GR_COLORMASK)(1, 0);
+    PEnd(P_ZPASS, began);
 }
 
 void __stdcall __attribute__((force_align_arg_pointer)) DepthPolygon(int n, unsigned char *v)
@@ -1863,7 +2193,10 @@ void __stdcall __attribute__((force_align_arg_pointer)) DepthLine(unsigned char 
 /* In place of the store that empties the batch once it is drawn. */
 void __cdecl __attribute__((force_align_arg_pointer)) DepthEnd(void)
 {
+    if (g_profile)
+        g_pc[C_POLYS] += *(unsigned int *)(g_r3 + R3_BATCH_N);
     if (g_zon) {
+        PEnd(P_BATCH, g_batch_began);
         DepthState(GR_ALWAYS, 1);
         GR(Gr1, R3_GR_DEPTHMODE)(GR_DISABLE);
         g_zon = 0;
@@ -2034,7 +2367,7 @@ static void LogCars(void)
     else if (now - since >= 1000) {
         lines++;
         since = now;
-        Log("TEMP car polygons, second %d: GT3 %u, GT4 %u, FT3 %u, FT4 %u: %u exact, %u missed, %u ambiguous, "
+        TLog("TEMP car polygons, second %d: GT3 %u, GT4 %u, FT3 %u, FT4 %u: %u exact, %u missed, %u ambiguous, "
             "%u near-clipped; W differs within one polygon by up to %.1f%%; wheel matrices drawn/game length "
             "%.4f..%.4f, game skew %.4f; %u at exact positions (moved up to %.2f subpixels)", lines,
             g_carlog.export[0], g_carlog.export[1], g_carlog.export[2], g_carlog.export[3], g_carlog.exact,
@@ -2058,7 +2391,7 @@ static void LogPerspective(void)
     else if (now - since >= 1000) {
         lines++;
         since = now;
-        Log("Perspective correction, second %d: %u polygons corrected, %u missed, %u ambiguous, %u cells, "
+        TLog("Perspective correction, second %d: %u polygons corrected, %u missed, %u ambiguous, %u cells, "
             "%u near-clipped, %u behind the near plane, %u screen-clipped, %u shared screen points told apart, "
             "%u with depth; vertices: %u from their polygon's own projection (%u of them shared their screen point "
             "with another depth), %u by screen point", lines,
@@ -2084,6 +2417,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
     short *ofs[2], old_ofs[2];
     int *clip[4], old_clip[4];
     int i;
+    unsigned long long began = PStart(), part;
     if (!b) {
         ((void (__cdecl *)(void *))DRAW_OTAG)(ot);
         return;
@@ -2114,12 +2448,18 @@ void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
     if (g_in3d)                           /* points clipped onto the edges stay inside: passed on unchanged */
         for (i = 0; i < 4; i++)
             *clip[i] += i < 2 ? -1 : 1;
+    part = PStart();
     ((void (__cdecl *)(void *))DRAW_OTAG)(ot);
+    PEnd(P_WALK, part);
     if (g_in3d) {
         g_in3d = g_premultiplied = 0;
+        part = PStart();
         FinishPerspective(b);
-        LogPerspective();
-        LogCars();
+        PEnd(P_FINISH, part);
+        if (g_diag) {
+            LogPerspective();
+            LogCars();
+        }
     }
     for (i = 0; i < 2; i++) {
         *scale[i] = old_scale[i];
@@ -2127,6 +2467,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
     }
     for (i = 0; i < 4; i++)
         *clip[i] = old_clip[i];
+    PEnd(P_DRAW3D, began);
 }
 
 /* Steady camera. Every frame FUN_00407F8E runs the logic, updates the cameras (FUN_0046BDD0 at 0x40A68F, 0x40A6AF),
@@ -2225,24 +2566,23 @@ static int g_camlog;
 static void CamLog(const Pose *game, const Pose *was, const Pose *drawn, const Pose *drew, int cut)
 {
     static unsigned int lines;
-    static FILE *f;
-    int i;
-    if (lines >= CAMLOG_LINES || (!f && !(f = fopen(g_logpath, "a"))))
+    char text[512];
+    int i, at;
+    if (lines >= CAMLOG_LINES)
         return;
-    fprintf(f, "TEMP cam %u t %lu cut %d game pos", ++lines, (unsigned long)GetTickCount(), cut);
+    at = snprintf(text, sizeof text, "TEMP cam %u t %lu cut %d game pos", ++lines, (unsigned long)GetTickCount(), cut);
     for (i = 0; i < 3; i++)
-        fprintf(f, " %d", game->pos[i] - was->pos[i]);
-    fprintf(f, " m");
+        at += snprintf(text + at, sizeof text - at, " %d", game->pos[i] - was->pos[i]);
+    at += snprintf(text + at, sizeof text - at, " m");
     for (i = 0; i < 9; i++)
-        fprintf(f, " %d", game->m[i] - was->m[i]);
-    fprintf(f, " | drawn pos");
+        at += snprintf(text + at, sizeof text - at, " %d", game->m[i] - was->m[i]);
+    at += snprintf(text + at, sizeof text - at, " | drawn pos");
     for (i = 0; i < 3; i++)
-        fprintf(f, " %d", drawn->pos[i] - drew->pos[i]);
-    fprintf(f, " m");
+        at += snprintf(text + at, sizeof text - at, " %d", drawn->pos[i] - drew->pos[i]);
+    at += snprintf(text + at, sizeof text - at, " m");
     for (i = 0; i < 9; i++)
-        fprintf(f, " %d", drawn->m[i] - drew->m[i]);
-    fputc('\n', f);
-    fflush(f);
+        at += snprintf(text + at, sizeof text - at, " %d", drawn->m[i] - drew->m[i]);
+    TLog("%s", text);
 }
 
 static void CamHold(SteadyCam *s, unsigned char *cam)
@@ -2332,19 +2672,23 @@ static void CamRelease(SteadyCam *s, unsigned char *cam)
 /* In place of the first camera's sky call: from here on the scene is built. */
 void __cdecl __attribute__((force_align_arg_pointer)) SteadySky(unsigned char *cam)
 {
+    unsigned long long began = PStart();
     CamHold(&g_cam[0], (unsigned char *)CAM_FIRST);
     if (*(volatile int *)CAM_SPLIT)
         CamHold(&g_cam[1], (unsigned char *)(CAM_FIRST + CAM_NEXT));
     else
         g_cam[1].have = 0;
+    PEnd(P_CAM, began);
     ((void (__cdecl *)(void *))SKY_DRAW)(cam);
 }
 
 /* In place of the call after the last scene builder. */
 void __cdecl __attribute__((force_align_arg_pointer)) SteadyDrawn(void)
 {
+    unsigned long long began = PStart();
     CamRelease(&g_cam[0], (unsigned char *)CAM_FIRST);
     CamRelease(&g_cam[1], (unsigned char *)(CAM_FIRST + CAM_NEXT));
+    PEnd(P_CAM, began);
     ((void (__cdecl *)(void))DRAWN_NEXT)();
 }
 
@@ -2486,12 +2830,14 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadyCar(unsigned char *c
     SteadyCarPose *s = CarSlot(car);
     int *at[CAR_INTS], now[CAR_INTS], n, i;
     short *m[CAR_SHORTS], mnow[CAR_SHORTS];
+    unsigned long long began;
     if (!g_steadycars) {                 /* only marks the car's polygons */
         g_cardraw = 1;
         ((void (__cdecl *)(void *, void *))CAR_DRAW)(cam, car);
         g_cardraw = 0;
         return;
     }
+    began = PStart();
     n = CarFields(car, at, m);
     for (i = 0; i < n; i++)
         now[i] = *at[i];
@@ -2504,16 +2850,20 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadyCar(unsigned char *c
         *at[i] = s->drawn[i];
     for (i = 0; i < CAR_SHORTS; i++)
         *m[i] = s->mdrawn[i];
-    CarWheelShape(mnow, s->mdrawn, CAR_SHORTS);        /* TEMP diagnostic */
+    if (g_diag)
+        CarWheelShape(mnow, s->mdrawn, CAR_SHORTS);    /* TEMP diagnostic */
+    PEnd(P_CARS, began);
     g_cardraw = 1;
     ((void (__cdecl *)(void *, void *))CAR_DRAW)(cam, car);
     g_cardraw = 0;
+    began = PStart();
     for (i = 0; i < n; i++)              /* the game's values back, except where the drawing has written since */
         if (*at[i] == s->drawn[i])
             *at[i] = now[i];
     for (i = 0; i < CAR_SHORTS; i++)
         if (*m[i] == s->mdrawn[i])
             *m[i] = mnow[i];
+    PEnd(P_CARS, began);
 }
 
 /* The patches are collected while the code is checked, and written only if everything was found. */
@@ -3216,6 +3566,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         QueryPerformanceFrequency(&g_freq);
         timeBeginPeriod(1);
         ReadIni();
+        g_profile = GetPrivateProfileIntA("BuggyTweaks", "Profile", 0, g_ini) != 0;       /* TEMP */
+        g_diag = GetPrivateProfileIntA("BuggyTweaks", "Diagnostics", 0, g_ini) != 0;      /* TEMP */
+        g_zskip = Wanted("DepthSkip");
         limiter = GetPrivateProfileIntA("BuggyTweaks", "OriginalSpeed", 0, g_ini) ? 0 : PatchLimiter();   /* TEMP test */
         if (!limiter && GetPrivateProfileIntA("BuggyTweaks", "OriginalSpeed", 0, g_ini))
             Log("TEMP test: the game's own frame limiter (original speed)");
@@ -3318,7 +3671,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
                 g_depthbuf = 0;
                 Log("Depth buffer: needs the perspective correction, painter's order as before");
             } else
-                Log("Depth buffer: on for the 3D (Z buffer, coplanar tolerance 1%%)");
+                Log("Depth buffer: on for the 3D (Z buffer, coplanar tolerance 1%%%s)",
+                    g_zskip ? ", depth drawn only where it can matter" : "");
             g_cells = (g_persp || g_finesub) && PatchCells();
             if (!g_persp)
                 Log("Subdivided polygons: need the perspective correction, their texture is left as it is");
@@ -3388,6 +3742,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             else
                 Log("Exact cars: car drawing calls not as expected, cars stay on whole subpixels");
         }
+        if (g_profile)
+            Log("TEMP profile: a line per frame over %.1f ms and a summary per second", PROF_SLOW_MS);
         if (PatchWorker())
             Log("Start-up: worker thread suspended only after its start-up (no hang)");
         else
