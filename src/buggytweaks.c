@@ -28,6 +28,17 @@
  * own calls (0x40B769, 0x47C300, 0x47E2E9): after each, the polygons it added are narrowed towards the screen's
  * centre by 1/k, back to their 4:3 shape. The 3D lists are not touched; full-width fades keep their width.
  *
+ * Subpixel precision (3D, like PGXP on PlayStation emulators). The game keeps screen coordinates as whole units of
+ * its 320x256 screen (12 pixels each at 3840), so vertices snap from unit to unit and the 3D trembles. With
+ * Subpixel = on every 3D screen coordinate is S = 8 times larger: the projection (H * S for x and y), the screen
+ * centre, the near-plane branch, the clamps, the off-screen rejects and the quad bounds test. While the 3D lists are
+ * walked (0x40B6EC, 0x40B743) the 3dfx renderer's scale is divided by S, and its draw offset and clip window
+ * multiplied by S; the 2D lists see the normal values. What else the 3D lists hold in screen units follows: the sky
+ * grid (rotated at S times the resolution), the sizes of particles and flares (their H), the flares' and light
+ * trails' own screen centre, the trails' width and lengths. Coordinates still fit the int16 pairs of the primitives
+ * (1024 * S). H itself (0xAE58E4) keeps 160: the near test and the level of detail read it. All or nothing, and
+ * only with the 3dfx renderer (config.dat), the only one whose scale the mod changes.
+ *
  * Start-up hang. The game creates a worker thread (FUN_00491880, start routine 0x491210) and may suspend it
  * (FUN_00491960, SuspendThread) right after. Under Wine a new thread first runs its start-up code holding the DLL
  * loader lock; suspended there, it kept the lock, and the main thread waited for it forever when it created the
@@ -39,7 +50,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.6.0"
+#define VERSION "0.7.2"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -258,6 +269,481 @@ static int HookCall(unsigned int site, unsigned int target, const void *to)
     return 1;
 }
 
+/* Subpixel precision */
+#define SUB_BITS      3
+#define SUBPIXEL      (1 << SUB_BITS)     /* S: screen units per original unit */
+#define CODE_FIRST    0x00401000u
+#define CODE_END      0x0049F000u     /* end of .text's last page */
+#define SCR_SX        0x00AE58F4u   /* projected x, and the copies SX0..SX2 of a polygon's vertices */
+#define SCR_SY        0x00AE5904u
+#define VIEW_X        0x00AE58BCu
+#define VIEW_Y        0x00AE58C0u
+#define CENTRE_X      0x00AE58C8u
+#define CENTRE_Y      0x00AE58CCu
+/* r_3dfx2.dll: the draw environment (the scale is R3_SCALE_X above, y follows it) */
+#define R3_SCALE_Y    0x59F920u     /* double */
+#define R3_OFS_X      0xD2F0u       /* int16 draw offset x, y at +4 */
+#define R3_CLIP_MIN   0x59FD30u     /* int32 x, y */
+#define R3_CLIP_MAX   0x59FD3Cu     /* int32 x, y */
+
+static int g_hy = 160 * SUBPIXEL;   /* H * S for the screen y */
+
+void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
+{
+    unsigned char *b = (unsigned char *)GetModuleHandleA("r_3dfx2.dll");
+    double *scale[2], old_scale[2];
+    short *ofs[2], old_ofs[2];
+    int *clip[4], old_clip[4];
+    int i;
+    if (!b) {
+        ((void (__cdecl *)(void *))DRAW_OTAG)(ot);
+        return;
+    }
+    scale[0] = (double *)(b + R3_SCALE_X);
+    scale[1] = (double *)(b + R3_SCALE_Y);
+    ofs[0] = (short *)(b + R3_OFS_X);
+    ofs[1] = (short *)(b + R3_OFS_X + 4);
+    clip[0] = (int *)(b + R3_CLIP_MIN);
+    clip[1] = (int *)(b + R3_CLIP_MIN + 4);
+    clip[2] = (int *)(b + R3_CLIP_MAX);
+    clip[3] = (int *)(b + R3_CLIP_MAX + 4);
+    for (i = 0; i < 2; i++) {
+        old_scale[i] = *scale[i];
+        old_ofs[i] = *ofs[i];
+        *scale[i] = old_scale[i] / SUBPIXEL;
+        *ofs[i] = (short)(old_ofs[i] * SUBPIXEL);
+    }
+    for (i = 0; i < 4; i++) {
+        old_clip[i] = *clip[i];
+        *clip[i] = old_clip[i] * SUBPIXEL;
+    }
+    ((void (__cdecl *)(void *))DRAW_OTAG)(ot);
+    for (i = 0; i < 2; i++) {
+        *scale[i] = old_scale[i];
+        *ofs[i] = old_ofs[i];
+    }
+    for (i = 0; i < 4; i++)
+        *clip[i] = old_clip[i];
+}
+
+/* The patches are collected while the code is checked, and written only if everything was found. */
+typedef struct { unsigned int at; unsigned char len, bytes[20]; } Patch;
+#define MAX_PATCHES   2700
+static Patch g_patch[MAX_PATCHES];
+static unsigned int g_npatch;
+static const char *g_bad;           /* the first code that did not match */
+
+static void Queue(unsigned int at, const void *bytes, int len)
+{
+    if (g_npatch == MAX_PATCHES) { g_bad = "patch table full"; return; }
+    g_patch[g_npatch].at = at;
+    g_patch[g_npatch].len = (unsigned char)len;
+    memcpy(g_patch[g_npatch].bytes, bytes, len);
+    g_npatch++;
+}
+
+static void Queue32(unsigned int at, unsigned int value) { Queue(at, &value, 4); }
+
+/* A call to "to" at "at", padded with nops to len bytes. */
+static void QueueCall(unsigned int at, const void *to, int len)
+{
+    unsigned char code[20];
+    int rel = (int)((UINT_PTR)to - (at + 5));
+    memset(code, 0x90, sizeof code);
+    code[0] = 0xE8;
+    memcpy(code + 1, &rel, 4);
+    Queue(at, code, len);
+}
+
+/* Find the code matching pat (byte "wild" may be anything, -1 for none); there must be exactly "want" places. */
+static unsigned int Find(const char *what, const unsigned char *pat, int len, int wild, unsigned int want,
+                         unsigned int *at)
+{
+    const unsigned char *a = (const unsigned char *)CODE_FIRST, *end = (const unsigned char *)CODE_END;
+    unsigned int n = 0;
+    int i;
+    for (; a + len <= end; a++) {
+        if (*a != pat[0]) continue;
+        for (i = 1; i < len && (i == wild || a[i] == pat[i]); i++)
+            ;
+        if (i < len) continue;
+        if (n < want) at[n] = (unsigned int)(UINT_PTR)a;
+        n++;
+    }
+    if (n != want) {
+        if (!g_bad) g_bad = what;
+        return 0;
+    }
+    return n;
+}
+
+static void Put32(unsigned char *p, unsigned int v) { memcpy(p, &v, 4); }
+
+/* opcode (2 bytes), 32-bit address, and for len 10 a 32-bit immediate */
+static void Absolute(unsigned char *p, unsigned char op0, unsigned char op1, unsigned int address, int value)
+{
+    p[0] = op0;
+    p[1] = op1;
+    Put32(p + 2, address);
+    Put32(p + 6, (unsigned int)value);
+}
+
+/* Y: "mov eax,[VY]; imul eax,[H]" (160) and "mov eax,[H]; imul eax,[VY]" (4) read g_hy instead of H.
+ * X: the 164 sites "mov eax,[H]; imul eax,[VX]", already on g_hx when the wide screen patch is in. */
+static void QueueProjection(int wide)
+{
+    unsigned char pat[12] = {0xA1, 0, 0, 0, 0, 0x0F, 0xAF, 0x05};
+    unsigned int at[PROJ_SITES], i, n;
+
+    Put32(pat + 1, wide ? (unsigned int)(UINT_PTR)&g_hx : PROJ_H);
+    Put32(pat + 8, VIEW_X);
+    n = Find("x projection", pat, 12, -1, PROJ_SITES, at);
+    for (i = 0; i < n; i++)
+        Queue32(at[i] + 1, (unsigned int)(UINT_PTR)&g_hx);
+
+    Put32(pat + 1, VIEW_Y);
+    Put32(pat + 8, PROJ_H);
+    n = Find("y projection", pat, 12, -1, 160, at);
+    for (i = 0; i < n; i++)
+        Queue32(at[i] + 8, (unsigned int)(UINT_PTR)&g_hy);
+
+    Put32(pat + 1, PROJ_H);
+    Put32(pat + 8, VIEW_Y);
+    n = Find("y projection (reversed)", pat, 12, -1, 4, at);
+    for (i = 0; i < n; i++)
+        Queue32(at[i] + 1, (unsigned int)(UINT_PTR)&g_hy);
+}
+
+/* Near branch (Z <= H): the view x, y are stored as screen coordinates, unprojected. They get the same scale as
+ * projected points: x * g_hx / 160 (S and the Hor+ factor; without /k the nearest polygons, just behind and below
+ * the car, stretched sideways against their projected neighbours), y * S. */
+static const int g_160 = 160;
+static void QueueNear(unsigned char **mem)
+{
+    unsigned char pat[20] = {0xA1, 0, 0, 0, 0, 0xA3, 0, 0, 0, 0, 0xA1, 0, 0, 0, 0, 0xA3};
+    unsigned char *s = *mem, *p = s;
+    unsigned int at[PROJ_SITES], i, n;
+    static const unsigned int view[2] = {VIEW_X, VIEW_Y}, scr[2] = {SCR_SX, SCR_SY};
+
+    Put32(pat + 1, VIEW_X);
+    Put32(pat + 6, SCR_SX);
+    Put32(pat + 11, VIEW_Y);
+    Put32(pat + 16, SCR_SY);
+    *p++ = 0x52;                                               /* push edx */
+    *p++ = 0xA1; Put32(p, view[0]); p += 4;                    /* mov eax,[VX] */
+    *p++ = 0xF7; *p++ = 0x2D; Put32(p, (unsigned int)(UINT_PTR)&g_hx); p += 4;   /* imul dword [g_hx] */
+    *p++ = 0xF7; *p++ = 0x3D; Put32(p, (unsigned int)(UINT_PTR)&g_160); p += 4;  /* idiv dword [160] */
+    *p++ = 0x5A;                                               /* pop edx */
+    *p++ = 0xA3; Put32(p, scr[0]); p += 4;                     /* mov [SX],eax */
+    *p++ = 0xA1; Put32(p, view[1]); p += 4;                    /* mov eax,[VY] */
+    *p++ = 0x6B; *p++ = 0xC0; *p++ = SUBPIXEL;                 /* imul eax,eax,S */
+    *p++ = 0xA3; Put32(p, scr[1]); p += 4;                     /* mov [SY],eax */
+    *p++ = 0xA1; Put32(p, VIEW_Y); p += 4;                     /* eax = VY, as the game's code leaves it */
+    *p++ = 0xC3;
+    *mem = p;
+    n = Find("near branch", pat, 20, -1, PROJ_SITES, at);
+    for (i = 0; i < n; i++)
+        QueueCall(at[i], s, 20);
+}
+
+/* The six places that store the screen centre store centre * S. */
+static void QueueCentre(unsigned char **mem)
+{
+    static const unsigned int sites[6] = {0x40EEB2, 0x40EEC0, 0x494C13, 0x494C1B, 0x49B973, 0x49B97B};
+    unsigned char *stub[2], *p = *mem;
+    unsigned int i;
+    for (i = 0; i < 2; i++) {
+        stub[i] = p;
+        *p++ = 0x50;                                           /* push eax */
+        *p++ = 0x6B; *p++ = 0xC0; *p++ = SUBPIXEL;             /* imul eax,eax,S */
+        *p++ = 0xA3; Put32(p, i ? CENTRE_Y : CENTRE_X); p += 4;
+        *p++ = 0x58;                                           /* pop eax */
+        *p++ = 0xC3;
+    }
+    *mem = p;
+    for (i = 0; i < 6; i++) {
+        unsigned char orig[5] = {0xA3};
+        Put32(orig + 1, i & 1 ? CENTRE_Y : CENTRE_X);
+        if (memcmp((const void *)(UINT_PTR)sites[i], orig, sizeof orig)) {
+            if (!g_bad) g_bad = "screen centre";
+        } else
+            QueueCall(sites[i], stub[i & 1], 5);
+    }
+}
+
+/* Clamps of SX and SY to +-0x400: cmp and mov, 164 of each for both bounds. */
+static void QueueClamps(void)
+{
+    static const unsigned int var[2] = {SCR_SX, SCR_SY};
+    unsigned char pat[10];
+    unsigned int at[164], i, n;
+    int v, hi, mov;
+    for (v = 0; v < 2; v++)
+        for (hi = 0; hi < 2; hi++)
+            for (mov = 0; mov < 2; mov++) {
+                int bound = hi ? 0x400 : -0x400;
+                Absolute(pat, mov ? 0xC7 : 0x81, mov ? 0x05 : 0x3D, var[v], bound);
+                n = Find("screen clamp", pat, 10, -1, 164, at);
+                for (i = 0; i < n; i++)
+                    Queue32(at[i] + 6, (unsigned int)(bound * SUBPIXEL));
+            }
+}
+
+/* Off-screen rejects on the three vertices: ">= 320+70 / 256+70" (imm32) and "<= -70" (imm8, which -70 * S does
+ * not fit: the compare moves into a thunk; ret keeps the flags). */
+static void QueueRejects(unsigned char **mem)
+{
+    static const unsigned int var[2][3] = {{0x00AE58F8u, 0x00AE58FCu, 0x00AE58F0u},
+                                           {0x00AE5908u, 0x00AE590Cu, 0x00AE5900u}};
+    unsigned char pat[10], *p = *mem, *thunk;
+    unsigned int at[39], i, n;
+    int axis, v;
+    for (axis = 0; axis < 2; axis++)
+        for (v = 0; v < 3; v++) {
+            int edge = axis ? 256 + 70 : 320 + 70;
+            Absolute(pat, 0x81, 0x3D, var[axis][v], edge);
+            n = Find("far edge reject", pat, 10, -1, 39, at);
+            for (i = 0; i < n; i++)
+                Queue32(at[i] + 6, (unsigned int)(edge * SUBPIXEL));
+
+            thunk = p;
+            Absolute(p, 0x81, 0x3D, var[axis][v], -70 * SUBPIXEL);
+            p[10] = 0xC3;
+            p += 11;
+            Absolute(pat, 0x83, 0x3D, var[axis][v], 0);
+            pat[6] = (unsigned char)-70;
+            n = Find("near edge reject", pat, 7, -1, 39, at);
+            for (i = 0; i < n; i++)
+                QueueCall(at[i], thunk, 7);
+        }
+    *mem = p;
+}
+
+/* Second clamp family, on the locals unpacked from a primitive (subdivided polygons): x to -160..480, y to
+ * -160..416; cmp and mov, the local's displacement varies. */
+static void QueueLocalClamps(void)
+{
+    static const struct { int value; unsigned int count; } c[3] = {{0x1E0, 36}, {0x1A0, 36}, {-0xA0, 72}};
+    unsigned char pat[7];
+    unsigned int at[72], i, n;
+    int k, mov;
+    for (k = 0; k < 3; k++)
+        for (mov = 0; mov < 2; mov++) {
+            pat[0] = mov ? 0xC7 : 0x81;
+            pat[1] = mov ? 0x45 : 0x7D;
+            pat[2] = 0;
+            Put32(pat + 3, (unsigned int)c[k].value);
+            n = Find("primitive clamp", pat, 7, 2, c[k].count, at);
+            for (i = 0; i < n; i++)
+                Queue32(at[i] + 3, (unsigned int)(c[k].value * SUBPIXEL));
+        }
+}
+
+/* The quad on-screen test (0x406530) compares the packed coordinates with width << 16 and height << 16. */
+static void QueueBounds(void)
+{
+    static const unsigned char orig[2][11] = {
+        {0x8B, 0x45, 0xBC, 0xC1, 0xE0, 0x10, 0xA3, 0x58, 0x23, 0x4A, 0x00},
+        {0x8B, 0x45, 0xC0, 0xC1, 0xE0, 0x10, 0xA3, 0x5C, 0x23, 0x4A, 0x00}};
+    static const unsigned char shift = 16 + SUB_BITS;
+    int i;
+    for (i = 0; i < 2; i++) {
+        unsigned int at = 0x40CE0D + i * sizeof orig[0];
+        if (memcmp((const void *)(UINT_PTR)at, orig[i], sizeof orig[i])) {
+            if (!g_bad) g_bad = "quad bounds";
+        } else
+            Queue(at + 5, &shift, 1);
+    }
+}
+
+/* Queue "bytes" at "at" if the game's code there is "orig". */
+static void QueueIf(const char *what, unsigned int at, const void *orig, const void *bytes, int len)
+{
+    if (memcmp((const void *)(UINT_PTR)at, orig, len)) {
+        if (!g_bad) g_bad = what;
+    } else
+        Queue(at, bytes, len);
+}
+
+/* The instructions that read the camera struct's screen centre (+0xB8, +0xBC) or H (+0xC0) for something drawn in
+ * the 3D lists: each calls a stub that does the same with S times the value. The camera itself keeps the original
+ * values (culling and level of detail read them). op: 0x8B mov, 0x03 add, 0x2B sub, 0xAF imul (0F AF). */
+static void QueueCameraReads(unsigned char **mem)
+{
+    static const struct { unsigned int at; unsigned char op, modrm, field; } site[] = {
+        /* sky: vertex + centre */
+        {0x427DAA, 0x03, 0x81, 0xBC}, {0x427DC1, 0x03, 0x8A, 0xB8}, {0x427DEB, 0x03, 0x81, 0xBC},
+        {0x427E03, 0x03, 0x8A, 0xB8}, {0x427E27, 0x03, 0x81, 0xBC}, {0x427E3F, 0x03, 0x8A, 0xB8},
+        {0x427E69, 0x03, 0x81, 0xBC}, {0x427E81, 0x03, 0x8A, 0xB8},
+        /* particle and flare sizes: size * H / z */
+        {0x464CE1, 0x8B, 0x80, 0xC0}, {0x4650CD, 0x8B, 0x80, 0xC0}, {0x4654EE, 0x8B, 0x80, 0xC0},
+        {0x4658A5, 0x8B, 0x80, 0xC0}, {0x46600A, 0xAF, 0x81, 0xC0}, {0x466025, 0xAF, 0x81, 0xC0},
+        {0x466B86, 0xAF, 0x81, 0xC0}, {0x466BA1, 0xAF, 0x81, 0xC0},
+        /* flare: its parts are placed from the centre */
+        {0x468A72, 0x2B, 0x81, 0xB8}, {0x468A86, 0x2B, 0x81, 0xBC}, {0x468AC0, 0x8B, 0x89, 0xB8},
+        {0x468AE2, 0x8B, 0x89, 0xBC}, {0x468B40, 0x03, 0x81, 0xB8}, {0x468B56, 0x03, 0x81, 0xBC},
+        {0x468BBA, 0x03, 0x81, 0xB8}, {0x468BD5, 0x03, 0x81, 0xBC}, {0x468C3F, 0x8B, 0x89, 0xB8},
+        {0x468C61, 0x8B, 0x89, 0xBC},
+        /* light trail: projects its previous point itself (H for y, centre) */
+        {0x46438F, 0x8B, 0x80, 0xC0}, {0x46439D, 0x8B, 0x80, 0xB8}, {0x4643AB, 0x8B, 0x80, 0xBC},
+    };
+    unsigned char *p = *mem;
+    unsigned int i;
+    for (i = 0; i < sizeof site / sizeof *site; i++) {
+        unsigned char orig[7], *o = orig, *stub = p;
+        int base = site[i].modrm & 7, reg = (site[i].modrm >> 3) & 7, len;
+        if (site[i].op == 0xAF) *o++ = 0x0F;
+        *o++ = site[i].op;
+        *o++ = site[i].modrm;
+        Put32(o, site[i].field);
+        len = (int)(o + 4 - orig);
+        if (site[i].op == 0x03 || site[i].op == 0x2B) {
+            *p++ = 0x50 + base;                                /* push base */
+            *p++ = 0x8B; *p++ = 0x80 | base << 3 | base;       /* mov base,[base+field] */
+            Put32(p, site[i].field); p += 4;
+            *p++ = 0xC1; *p++ = 0xE0 | base; *p++ = SUB_BITS;  /* shl base,3 */
+            *p++ = site[i].op; *p++ = 0xC0 | reg << 3 | base;  /* add/sub reg,base */
+            *p++ = 0x58 + base;                                /* pop base */
+        } else {
+            memcpy(p, orig, len); p += len;                    /* mov / imul reg,[base+field] */
+            *p++ = 0xC1; *p++ = 0xE0 | reg; *p++ = SUB_BITS;   /* shl reg,3 */
+        }
+        *p++ = 0xC3;
+        if (memcmp((const void *)(UINT_PTR)site[i].at, orig, len)) {
+            if (!g_bad) g_bad = "camera read";
+        } else
+            QueueCall(site[i].at, stub, len);
+    }
+    *mem = p;
+}
+
+/* The other screen units of the 3D lists. */
+static void QueueScreenUnits(unsigned char **mem)
+{
+    /* sky: "sar [VX or VY],12" after the roll rotation keeps SUB_BITS of the fraction (4 vertices) */
+    static const unsigned int sky[4] = {0x427A18, 0x427B07, 0x427BF7, 0x427D0B};
+    static const unsigned char line_orig[9] = {0xA1, 0xA0, 0xC7, 0x89, 0x00, 0x66, 0xFF, 0x40, 0x10};
+    static const unsigned char trail_orig[7] = {0x8B, 0x45, 0xB0, 0x0F, 0xAF, 0x45, 0xA4};
+    static const unsigned char six[5] = {0xB9, 6, 0, 0, 0}, six_s[5] = {0xB9, 6 * SUBPIXEL, 0, 0, 0};
+    static const unsigned char far_orig[5] = {0x3D, 0x00, 0x02, 0, 0}, far_s[5] = {0x3D, 0, 0x02 * SUBPIXEL, 0, 0};
+    static const unsigned char len_orig[4] = {0x83, 0x7D, 0xBC, 8}, len_s[4] = {0x83, 0x7D, 0xBC, 8 * SUBPIXEL};
+    static const unsigned char head_x[4] = {0xC1, 0x65, 0xA4, 2}, head_x_s[4] = {0xC1, 0x65, 0xA4, 2 + SUB_BITS};
+    static const unsigned char head_y[4] = {0xC1, 0x65, 0xA0, 2}, head_y_s[4] = {0xC1, 0x65, 0xA0, 2 + SUB_BITS};
+    static const unsigned char width[3] = {0xC1, 0xE0, 8}, width_s[3] = {0xC1, 0xE0, 8 + SUB_BITS};
+    unsigned char orig[7] = {0xC1, 0x3D}, bytes[7], *p = *mem;
+    unsigned int i;
+
+    for (i = 0; i < 8; i++) {
+        unsigned int at = sky[i / 2] + (i & 1) * 7;
+        Put32(orig + 2, i & 1 ? VIEW_Y : VIEW_X);
+        orig[6] = 12;
+        memcpy(bytes, orig, 7);
+        bytes[6] = 12 - SUB_BITS;
+        QueueIf("sky rotation", at, orig, bytes, 7);
+    }
+
+    /* sprites drawn as fans: segments = size / 6 + 8, the size now S times larger */
+    QueueIf("sprite segments", 0x465124, six, six_s, 5);
+    QueueIf("sprite segments", 0x465545, six, six_s, 5);
+
+    /* a spark line of no length is made one original unit long */
+    if (memcmp((const void *)0x4673A8, line_orig, sizeof line_orig)) {
+        if (!g_bad) g_bad = "spark line";
+    } else {
+        QueueCall(0x4673A8, p, sizeof line_orig);
+        memcpy(p, line_orig, 5); p += 5;                       /* mov eax,[primitive] */
+        *p++ = 0x66; *p++ = 0x83; *p++ = 0x40; *p++ = 0x10; *p++ = SUBPIXEL;   /* add word [eax+0x10],S */
+        *p++ = 0xC3;
+    }
+
+    /* light trail: its x takes the projection's H for x (Hor+ too), lengths and width S times larger */
+    if (memcmp((const void *)0x4643FE, trail_orig, sizeof trail_orig)) {
+        if (!g_bad) g_bad = "light trail";
+    } else {
+        QueueCall(0x4643FE, p, sizeof trail_orig);
+        *p++ = 0xA1; Put32(p, (unsigned int)(UINT_PTR)&g_hx); p += 4;   /* mov eax,[g_hx] */
+        memcpy(p, trail_orig + 3, 4); p += 4;                  /* imul eax,[x] */
+        *p++ = 0xC3;
+    }
+    QueueIf("light trail", 0x464451, far_orig, far_s, 5);
+    QueueIf("light trail", 0x464464, far_orig, far_s, 5);
+    QueueIf("light trail", 0x4644C3, len_orig, len_s, 4);
+    QueueIf("light trail", 0x464839, len_orig, len_s, 4);
+    QueueIf("light trail", 0x4644E7, head_x, head_x_s, 4);
+    QueueIf("light trail", 0x4644EB, head_y, head_y_s, 4);
+    QueueIf("light trail", 0x464866, width, width_s, 3);
+    QueueIf("light trail", 0x464873, width, width_s, 3);
+    *mem = p;
+}
+
+static int CallsDrawOTag(unsigned int site)
+{
+    return *(unsigned char *)site == 0xE8 && site + 5 + *(int *)(site + 1) == DRAW_OTAG;
+}
+
+/* k: the wide screen's widening of x, 1 without it. */
+static int PatchSubpixel(int wide, float k)
+{
+    unsigned char *stubs, *p;
+    unsigned int i;
+    DWORD old;
+    stubs = p = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!stubs) {
+        g_bad = "no memory";
+        return 0;
+    }
+    QueueProjection(wide);
+    QueueNear(&p);
+    QueueCentre(&p);
+    QueueClamps();
+    QueueRejects(&p);
+    QueueLocalClamps();
+    QueueBounds();
+    QueueCameraReads(&p);
+    QueueScreenUnits(&p);
+    if (!CallsDrawOTag(0x40B6EC) || !CallsDrawOTag(0x40B743))
+        if (!g_bad) g_bad = "3D list calls";
+    if (!g_bad && !VirtualProtect((void *)CODE_FIRST, CODE_END - CODE_FIRST, PAGE_EXECUTE_READWRITE, &old))
+        g_bad = "code not writable";
+    if (g_bad) {
+        VirtualFree(stubs, 0, MEM_RELEASE);
+        return 0;
+    }
+    for (i = 0; i < g_npatch; i++)
+        memcpy((void *)(UINT_PTR)g_patch[i].at, g_patch[i].bytes, g_patch[i].len);
+    VirtualProtect((void *)CODE_FIRST, CODE_END - CODE_FIRST, old, &old);
+    g_hx = (int)(160.0f * SUBPIXEL / k + 0.5f);
+    g_hy = 160 * SUBPIXEL;
+    HookCall(0x40B6EC, DRAW_OTAG, (const void *)DrawOTag3D);
+    HookCall(0x40B743, DRAW_OTAG, (const void *)DrawOTag3D);
+    FlushInstructionCache(GetCurrentProcess(), (void *)CODE_FIRST, CODE_END - CODE_FIRST);
+    FlushInstructionCache(GetCurrentProcess(), stubs, 4096);
+    return 1;
+}
+
+static int SubpixelWanted(void)
+{
+    char v[8];
+    GetPrivateProfileStringA("BuggyTweaks", "Subpixel", "on", v, sizeof v, g_ini);
+    return lstrcmpiA(v, "off") != 0;
+}
+
+static int Renderer3dfx(void)       /* config.dat, first dword: 0 software, 1 Direct3D, 2 PowerVR, 3 3dfx */
+{
+    char path[MAX_PATH], *s;
+    DWORD renderer = 0;
+    FILE *f;
+    strcpy(path, g_ini);
+    s = strrchr(path, '\\');
+    if (!s || (size_t)(s - path) + sizeof "\\config.dat" > sizeof path) return 0;
+    strcpy(s + 1, "config.dat");
+    f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fread(&renderer, sizeof renderer, 1, f) != 1) renderer = 0;
+    fclose(f);
+    return renderer == 3;
+}
+
 #define IAT_SUSPEND   0x00AE6430u   /* bug.exe's import slot for KERNEL32!SuspendThread */
 #define WORKER_PUSH   0x0049189Du   /* imm32 of "push 0x491210" (the worker's start routine) */
 #define WORKER_START  0x00491210u
@@ -322,6 +808,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         char *s;
+        int wide;
         DisableThreadLibraryCalls(inst);
         GetModuleFileNameA(inst, g_ini, sizeof g_ini);
         s = strrchr(g_ini, '.'); if (s) strcpy(s, ".ini");
@@ -339,7 +826,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             Log("3dfx renderer: 32-bit desktop accepted");
         else
             Log("3dfx desktop check not as expected: left as it is");
-        switch (PatchWide()) {
+        wide = PatchWide();
+        switch (wide) {
         case 1:
             if (HookCall(0x40B769, DRAW_OTAG, (const void *)DrawOTag2D) + HookCall(0x47C300, DRAW_OTAG, (const void *)DrawOTag2D) +
                 HookCall(0x47E2E9, DRAW_OTAG, (const void *)DrawOTag2D) == 3)
@@ -350,6 +838,15 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         case -1: Log("Wide screen: 4:3 or narrower desktop, 3D left as it is"); break;
         default: Log("Wide screen: projection code not as expected, 3D left as it is");
         }
+        if (!SubpixelWanted())
+            Log("Subpixel precision: off");
+        else if (!Renderer3dfx())
+            Log("Subpixel precision: needs the 3dfx renderer (config.dat), 3D left as it is");
+        else if (PatchSubpixel(wide == 1, wide == 1 ? g_k : 1.0f))
+            Log("Subpixel precision: 3D screen coordinates x%d (H %d for x, %d for y), %u patches", SUBPIXEL, g_hx,
+                g_hy, g_npatch);
+        else
+            Log("Subpixel precision: %s not as expected, nothing of it applied", g_bad);
         if (PatchWorker())
             Log("Start-up: worker thread suspended only after its start-up (no hang)");
         else
