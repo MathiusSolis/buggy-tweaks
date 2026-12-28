@@ -61,6 +61,11 @@
  * rest): from the first scene builder (the sky, 0x40A6C0) to the call after the last one (0x40A8B1), then the game's
  * values are put back. Its smoothing, physics and logic never see the drawn pose.
  *
+ * Steady cars. The cars never settle either: with a steady camera their bodies, wheels and shadows shimmer (the
+ * physics round to integers every frame; the wheels are placed from the body's position in whole world units). Each
+ * car is drawn (FUN_0043F21B) from the mean of its last two poses, with the same kind of dead zone, and gets the
+ * game's values back as soon as it is drawn.
+ *
  * Start-up hang. The game creates a worker thread (FUN_00491880, start routine 0x491210) and may suspend it
  * (FUN_00491960, SuspendThread) right after. Under Wine a new thread first runs its start-up code holding the DLL
  * loader lock; suspended there, it kept the lock, and the main thread waited for it forever when it created the
@@ -72,7 +77,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.8.8"
+#define VERSION "0.8.9"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -792,6 +797,134 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadyDrawn(void)
     ((void (__cdecl *)(void))DRAWN_NEXT)();
 }
 
+/* Steady cars. FUN_0043F21B(camera, car) draws a car: body, shadow (FUN_00440ED1), wheels, wheel dust, antenna. It is
+ * called only from the world drawing (FUN_0040DD50), in the steady camera's window, once per car and per camera. The
+ * pose it reads: the body's position (+0x1B0, 3 int32) and matrix (+0x1C8, 9 int16); of each wheel (every 0x110
+ * bytes) its position (+0x2F8), matrix (+0x310, steering and spin included) and ground height under it (+0x2B4, for
+ * the shadow); of each antenna part (list at +0x6A4) its two bend angles (+0x3C, +0x44). All positions 4096 = one
+ * world unit. */
+#define CAR_DRAW      0x0043F21Bu       /* cdecl (camera, car) */
+#define CAR_POS       0x1B0u
+#define CAR_MATRIX    0x1C8u
+#define CAR_WHEELS    4
+#define WHEEL_STRIDE  0x110u
+#define WHEEL_GROUND  0x2B4u
+#define WHEEL_POS     0x2F8u
+#define WHEEL_MATRIX  0x310u
+#define CAR_PARTS     0x6A4u            /* antenna: linked list, next part at +0 */
+#define PART_ANGLE_X  0x3Cu
+#define PART_ANGLE_Z  0x44u
+#define PARTS_MAX     4                 /* parts beyond these are drawn as the game has them */
+#define CAR_INTS      (3 + CAR_WHEELS * 4 + PARTS_MAX * 2)
+#define CAR_SHORTS    (9 * (1 + CAR_WHEELS))     /* the body's matrix, then the wheels' */
+#define CAR_HOLD_TURN (4 * 2)           /* in sums of two (half units), as HOLD_TURN and HOLD_MOVE */
+#define CAR_HOLD_MOVE (512 * 2)         /* 1/8 world unit: the car is drawn in whole units relative to the camera */
+#define CAR_SLOTS     32                /* 16 cars in the game's array, and the menu's */
+
+typedef struct {
+    unsigned char *car;
+    int have, nint;
+    int game[CAR_INTS], drawn[CAR_INTS], sum[CAR_INTS];
+    short mgame[CAR_SHORTS], mdrawn[CAR_SHORTS];
+    int msum[CAR_SHORTS];
+} SteadyCarPose;
+static SteadyCarPose g_car[CAR_SLOTS];
+
+/* Where the pose of "car" lives; returns the number of ints. */
+static int CarFields(unsigned char *car, int **at, short **m)
+{
+    unsigned char *part;
+    int i, j, n = 0;
+    for (i = 0; i < 3; i++)
+        at[n++] = (int *)(car + CAR_POS) + i;
+    for (j = 0; j < CAR_WHEELS; j++) {
+        for (i = 0; i < 3; i++)
+            at[n++] = (int *)(car + WHEEL_POS + j * WHEEL_STRIDE) + i;
+        at[n++] = (int *)(car + WHEEL_GROUND + j * WHEEL_STRIDE);
+    }
+    for (part = *(unsigned char **)(car + CAR_PARTS), j = 0; part && j < PARTS_MAX;
+         part = *(unsigned char **)part, j++) {
+        at[n++] = (int *)(part + PART_ANGLE_X);
+        at[n++] = (int *)(part + PART_ANGLE_Z);
+    }
+    for (i = 0; i < CAR_SHORTS; i++)
+        m[i] = (short *)(car + (i < 9 ? CAR_MATRIX : WHEEL_MATRIX + (i / 9 - 1) * WHEEL_STRIDE)) + i % 9;
+    return n;
+}
+
+static SteadyCarPose *CarSlot(unsigned char *car)
+{
+    static unsigned int next;
+    SteadyCarPose *s;
+    int i;
+    for (i = 0; i < CAR_SLOTS; i++)
+        if (g_car[i].car == car)
+            return &g_car[i];
+    s = &g_car[next++ % CAR_SLOTS];
+    s->car = car;
+    s->have = 0;
+    return s;
+}
+
+/* Move the history on by the pose read from the game: the drawn pose follows the mean of this one and the last. */
+static void CarAdvance(SteadyCarPose *s, const int *now, int n, const short *m)
+{
+    int i, j, cut = !s->have || n != s->nint;
+    /* a car that jumped (restart, put back on the track) is not averaged with where it was */
+    for (i = 0; !cut && i < 3; i++)
+        cut = llabs((long long)now[i] - s->game[i]) > CUT_MOVE;
+    for (i = 0; !cut && i < 9; i++)
+        cut = abs(m[i] - s->mgame[i]) > CUT_TURN;
+    for (i = 0; i < n; i++) {
+        int sum = (int)(((long long)now[i] + (cut ? now[i] : s->game[i])) >> 1) * 2;
+        if (cut || llabs((long long)sum - s->sum[i]) > CAR_HOLD_MOVE)
+            s->sum[i] = sum;
+        s->drawn[i] = s->sum[i] / 2;
+        s->game[i] = now[i];
+    }
+    for (j = 0; j < CAR_SHORTS; j += 9) {
+        int spun = cut;                  /* a wheel turning fast: the mean of two such matrices would shrink it */
+        for (i = j; !spun && i < j + 9; i++)
+            spun = abs(m[i] - s->mgame[i]) > CUT_TURN;
+        for (i = j; i < j + 9; i++) {
+            int sum = m[i] + (spun ? m[i] : s->mgame[i]);
+            if (spun || abs(sum - s->msum[i]) > CAR_HOLD_TURN)
+                s->msum[i] = sum;
+            s->mdrawn[i] = (short)(s->msum[i] >> 1);
+            s->mgame[i] = m[i];
+        }
+    }
+    s->nint = n;
+    s->have = 1;
+}
+
+/* In place of the calls that draw a car. */
+void __cdecl __attribute__((force_align_arg_pointer)) SteadyCar(unsigned char *cam, unsigned char *car)
+{
+    SteadyCarPose *s = CarSlot(car);
+    int *at[CAR_INTS], now[CAR_INTS], n, i;
+    short *m[CAR_SHORTS], mnow[CAR_SHORTS];
+    n = CarFields(car, at, m);
+    for (i = 0; i < n; i++)
+        now[i] = *at[i];
+    for (i = 0; i < CAR_SHORTS; i++)
+        mnow[i] = *m[i];
+    /* split screen: the second camera draws the same frame's pose, the history moves once per frame */
+    if (!s->have || n != s->nint || !*(volatile int *)CAM_SPLIT || cam != (unsigned char *)(CAM_FIRST + CAM_NEXT))
+        CarAdvance(s, now, n, mnow);
+    for (i = 0; i < n; i++)
+        *at[i] = s->drawn[i];
+    for (i = 0; i < CAR_SHORTS; i++)
+        *m[i] = s->mdrawn[i];
+    ((void (__cdecl *)(void *, void *))CAR_DRAW)(cam, car);
+    for (i = 0; i < n; i++)              /* the game's values back, except where the drawing has written since */
+        if (*at[i] == s->drawn[i])
+            *at[i] = now[i];
+    for (i = 0; i < CAR_SHORTS; i++)
+        if (*m[i] == s->mdrawn[i])
+            *m[i] = mnow[i];
+}
+
 /* The patches are collected while the code is checked, and written only if everything was found. */
 typedef struct { unsigned int at; unsigned char len, bytes[20]; } Patch;
 #define MAX_PATCHES   2700
@@ -1277,6 +1410,19 @@ static int PatchSteadyCamera(void)
            HookCall(SKY_CALL, SKY_DRAW, (const void *)SteadySky);
 }
 
+static int PatchSteadyCars(void)
+{
+    static const unsigned int site[4] = {0x40F1F4, 0x40F21C, 0x40F28D, 0x40F308};
+    int i;
+    for (i = 0; i < 4; i++)
+        if (!Calls(site[i], CAR_DRAW))
+            return 0;
+    for (i = 0; i < 4; i++)
+        if (!HookCall(site[i], CAR_DRAW, (const void *)SteadyCar))
+            return 0;                    /* the hooked ones work on their own */
+    return 1;
+}
+
 static int Wanted(const char *key)  /* an on/off key, on by default */
 {
     char v[8];
@@ -1442,6 +1588,12 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             Log("Steady camera: the 3D is drawn from the mean of the last two camera poses (drawing only)");
         else
             Log("Steady camera: frame code not as expected, camera left as it is");
+        if (!Wanted("SteadyCars"))
+            Log("Steady cars: off");
+        else if (PatchSteadyCars())
+            Log("Steady cars: each car is drawn from the mean of its last two poses (4 draw calls, drawing only)");
+        else
+            Log("Steady cars: car drawing calls not as expected, cars left as they are");
         if (PatchWorker())
             Log("Start-up: worker thread suspended only after its start-up (no hang)");
         else
