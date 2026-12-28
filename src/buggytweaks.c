@@ -71,6 +71,17 @@
  * to the exact one, in 1/256 view units, and every projection made with that translation adds it. The game's integer
  * view coordinates (near test, draw order, culling) are unchanged.
  *
+ * Fine subdivision. The subdividers build a 5x5 grid from a polygon's four corners (two of them bilinear, four as the
+ * two triangles of one or the other diagonal) in whole model units (and its u, v, always bilinear, in whole texels),
+ * each step a quarter truncated towards zero: points a few units (and texels) off the parent's edges and surface, so
+ * near ground showed seams and cracks. The rotation of every vertex is truncated to whole view units too (R * v >> 12,
+ * inline in all the drawing code), so points on a straight edge left it, by a different amount as the camera turned.
+ * For drawing only, every projection made from a model vertex redoes the rotation with its fraction, and in a
+ * subdivision with the grid point's exact position (from the parent's corners, in 1/16 units); the renderer gets the
+ * cells' exact u, v (1/16 texel) with the same inset as a whole polygon; and the cells' screen clamps are the whole
+ * polygons' (-0x400..0x400; at -160..480 x -160..416 they bent the edges of large near cells). The game's integer
+ * coordinates, grid and tests are unchanged.
+ *
  * Steady cars. The cars never settle either: with a steady camera their bodies, wheels and shadows shimmer (the
  * physics round to integers every frame; the wheels are placed from the body's position in whole world units). Each
  * car is drawn (FUN_0043F21B) from the mean of its last two poses, with the same kind of dead zone, and gets the
@@ -87,7 +98,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.9.0"
+#define VERSION "0.9.1"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -417,6 +428,7 @@ static const struct { unsigned int at, kind; } g_fine_site[9] = {
     {0x464C04, FINE_POINT},
 };
 
+static const unsigned char g_column[3][3] = {{1, 4, 0}, {6, 7, 5}, {9, 10, 8}};   /* R's int16 per row (x, y, z) */
 static int g_fine;                      /* the last recorded translation is valid */
 static int g_fine_tr[3], g_fine_d[3];   /* it, and what to add to it in 1/FINE view units */
 
@@ -425,7 +437,6 @@ static int g_fine_tr[3], g_fine_d[3];   /* it, and what to add to it in 1/FINE v
 void __cdecl __attribute__((force_align_arg_pointer)) FineRotate(const int *in, int *out, const unsigned char *frame,
                                                                  unsigned int ret)
 {
-    static const unsigned char column[3][3] = {{1, 4, 0}, {6, 7, 5}, {9, 10, 8}};   /* R's int16 per row */
     const unsigned char *cam = *(const unsigned char *const *)(frame + 8);
     const unsigned char *what = *(const unsigned char *const *)(frame + 12);
     const int *pos = (const int *)(cam + 0x1C);
@@ -466,7 +477,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) FineRotate(const int *in, 
     for (i = 0; i < 3; i++) {
         long long sum = 0, fine;
         for (j = 0; j < 3; j++)
-            sum += ((const short *)GTE_R)[column[i][j]] * exact[j];
+            sum += ((const short *)GTE_R)[g_column[i][j]] * exact[j];
         fine = ((sum + (1 << (23 - FINE_BITS))) >> (24 - FINE_BITS)) - (long long)out[i] * FINE;
         if (fine > FINE_MAX || fine < -FINE_MAX)
             return;
@@ -484,30 +495,136 @@ void FineRotateEntry(void);
 __asm__(".text\n\t.globl _FineRotateEntry\n_FineRotateEntry:\n\tpushl (%esp)\n\tpushl %ebp\n\tpushl 16(%esp)\n"
         "\tpushl 16(%esp)\n\tcall _FineRotate\n\taddl $16, %esp\n\tret\n");
 
+/* Fine subdivision (see the top). Grid point r, c of a subdivided polygon is number r * 5 + c; its corners are 0, 4,
+ * 20 and 24 (the subdividers' 3rd, 4th, 1st and 2nd argument). Subdividers 0 and 3 fill it bilinearly, 1 and 4 as two
+ * triangles split from point 0 to 24, 2 and 5 split from 4 to 20. The heightfield subdividers keep the grid of polygon n
+ * at GRID_FIELD + 200 * n, the others one at GRID_QUAD: int16 x, y, z and 2 unused bytes per point. */
+#define GRID_FIELD    0x004A2970u
+#define GRID_QUAD     0x00AE1248u
+#define GRID_POINTS   25
+#define GRID_OFF      8             /* units: the game's point is never further from the exact one */
+#define UV_OFF        (8 * 16)      /* 1/16 texel: nor its u, v */
+
+typedef struct {
+    int on;                         /* a subdivider is running */
+    int split;                      /* how it fills the grid: 0 bilinear, 1 diagonal 0-24, 2 diagonal 4-20 */
+    const short *grid;
+    int corner[4][3];               /* the parent's vertices, in grid order: points 0, 4, 20, 24 */
+    int uv[4][2];                   /* and their u, v, inset, in 1/16 texel */
+    unsigned int xy[GRID_POINTS];   /* where each grid point was drawn (clamped as a cell's) */
+    unsigned int drawn;             /* bit per point: xy is set */
+} Subdivision;
+static Subdivision g_sub;
+static int g_finesub;               /* INI FineSubdivision */
+/* the screen clamps of a subdivided polygon's points, as QueueLocalClamps leaves them */
+static int g_cell_lo = -160 * SUBPIXEL, g_cell_hi_x = 480 * SUBPIXEL, g_cell_hi_y = 416 * SUBPIXEL;
+
+/* A value of the four corners at grid point k, in 1/16 of its unit: split as in g_sub.split. */
+static int Interpolate(int split, int k, int v0, int v4, int v20, int v24)
+{
+    int r = k / 5, c = k % 5;
+    if (split == 1)
+        return 16 * v0 + 4 * (c >= r ? c * (v4 - v0) + r * (v24 - v4) : r * (v20 - v0) + c * (v24 - v20));
+    if (split == 2)
+        return c + r <= 4 ? 16 * v0 + 4 * (c * (v4 - v0) + r * (v20 - v0))
+                          : 16 * v24 + 4 * ((4 - c) * (v20 - v24) + (4 - r) * (v4 - v24));
+    return (4 - r) * ((4 - c) * v0 + c * v4) + r * ((4 - c) * v20 + c * v24);
+}
+
+/* The exact position (1/16 units) of the model vertex p; returns its grid point, or -1. */
+static int SubPoint(const int p[3], int exact[3])
+{
+    static const unsigned char point[4] = {0, 4, 20, 24};
+    int i, j, k;
+    for (i = 0; i < 3; i++)
+        exact[i] = p[i] * 16;
+    if (!g_sub.on)
+        return -1;
+    for (j = 0; j < 4; j++)          /* corners first: they are drawn before the grid is made */
+        if (!memcmp(p, g_sub.corner[j], sizeof g_sub.corner[j]))
+            return point[j];
+    for (k = 0; k < GRID_POINTS; k++) {
+        const short *v = g_sub.grid + k * 4;
+        int e[3];
+        if (v[0] != p[0] || v[1] != p[1] || v[2] != p[2])
+            continue;
+        for (i = 0; i < 3; i++) {
+            e[i] = Interpolate(g_sub.split, k, g_sub.corner[0][i], g_sub.corner[1][i], g_sub.corner[2][i],
+                               g_sub.corner[3][i]);
+            if (abs(e[i] - p[i] * 16) > GRID_OFF * 16)
+                return -1;
+        }
+        memcpy(exact, e, sizeof e);
+        return k;
+    }
+    return -1;
+}
+
+/* The vertex just projected is input "set" (the globals SX0..SX2's vertices are rotated from): if the game's view
+ * coordinates are (R * v >> 12) + T of it, "view" (1/FINE units) gets them with the fraction, at the exact point. */
+static int ExactView(int set, long long view[3], int *point)
+{
+    static const unsigned int input[3][3] = {{0x00AE5928u, 0x00AE5934u, 0x00AE5940u},
+                                             {0x00AE5920u, 0x00AE592Cu, 0x00AE5938u},
+                                             {0x00AE5924u, 0x00AE5930u, 0x00AE593Cu}};
+    static const unsigned int tr[3] = {GTE_TR_X, GTE_TR_Y, GTE_TR_Z};
+    const short *r = (const short *)GTE_R;
+    int p[3], e[3], i, j;
+    for (j = 0; j < 3; j++)
+        p[j] = *(volatile int *)input[set][j];
+    for (i = 0; i < 3; i++) {
+        long long sum = 0;
+        for (j = 0; j < 3; j++)
+            sum += (long long)r[g_column[i][j]] * p[j];
+        if ((int)(sum >> 12) + *(volatile int *)tr[i] != *(volatile int *)(VIEW_X + i * 4))
+            return 0;
+    }
+    *point = SubPoint(p, e);
+    for (i = 0; i < 3; i++) {
+        long long sum = 0;           /* 4096 * 16 = 1 */
+        for (j = 0; j < 3; j++)
+            sum += (long long)r[g_column[i][j]] * e[j];
+        view[i] = ((sum + (1 << (15 - FINE_BITS))) >> (16 - FINE_BITS)) + (long long)*(volatile int *)tr[i] * FINE;
+    }
+    return 1;
+}
+
 /* Called from every projection once the screen centre is added (integer code only: the game's registers are saved
- * by the stub, the FPU is not): the point is projected again with the fine camera, and its depth recorded. */
-void __cdecl __attribute__((force_align_arg_pointer)) ProjectionEnd(void)
+ * by the stub, the FPU is not), with the set of input globals the vertex came from (-1: unknown): the point is
+ * projected again with the fine camera and subdivision, and its depth recorded. */
+void __cdecl __attribute__((force_align_arg_pointer)) ProjectionEnd(int set)
 {
     int h = *(volatile int *)PROJ_H, z = *(volatile int *)VIEW_Z;
     int fine = g_fine && *(volatile int *)GTE_TR_X == g_fine_tr[0] && *(volatile int *)GTE_TR_Y == g_fine_tr[1] &&
                *(volatile int *)GTE_TR_Z == g_fine_tr[2];
-    long long zz = (long long)z * FINE + (fine ? g_fine_d[2] : 0);         /* depth in 1/FINE view units */
-    int x, y, cx, cy;
+    long long view[3], zz;
+    int x, y, cx, cy, i, exact, point = -1;
     unsigned int w = W_ONE;
+    for (i = 0; i < 3; i++)
+        view[i] = (long long)*(volatile int *)(VIEW_X + i * 4) * FINE;
+    exact = g_finesub && set >= 0 && ExactView(set, view, &point);
+    if (fine)
+        for (i = 0; i < 3; i++)
+            view[i] += g_fine_d[i];
+    zz = view[2];                                                          /* depth in 1/FINE view units */
     if (z <= h && zz < (long long)g_znear * FINE)                          /* the near branch draws from g_znear */
         zz = (long long)g_znear * FINE;
-    if (fine && zz > 0) {
-        long long vx = (long long)*(volatile int *)VIEW_X * FINE + g_fine_d[0];
-        long long vy = (long long)*(volatile int *)VIEW_Y * FINE + g_fine_d[1];
-        *(volatile int *)SCR_SX = *(volatile int *)CENTRE_X + (int)(g_hx * vx / zz);
-        *(volatile int *)SCR_SY = *(volatile int *)CENTRE_Y + (int)(g_hy * vy / zz);
+    if ((fine || exact) && zz > 0) {
+        *(volatile int *)SCR_SX = *(volatile int *)CENTRE_X + (int)(g_hx * view[0] / zz);
+        *(volatile int *)SCR_SY = *(volatile int *)CENTRE_Y + (int)(g_hy * view[1] / zz);
     }
-    if (!g_persp)
+    if (!g_persp && point < 0)
         return;
     x = Clamp(*(volatile int *)SCR_SX, -CLAMP_ALL, CLAMP_ALL);
     y = Clamp(*(volatile int *)SCR_SY, -CLAMP_ALL, CLAMP_ALL);
-    cx = Clamp(x, -160 * SUBPIXEL, 480 * SUBPIXEL);
-    cy = Clamp(y, -160 * SUBPIXEL, 416 * SUBPIXEL);
+    cx = Clamp(x, g_cell_lo, g_cell_hi_x);
+    cy = Clamp(y, g_cell_lo, g_cell_hi_y);
+    if (point >= 0) {
+        g_sub.xy[point] = DepthKey(cx, cy);
+        g_sub.drawn |= 1u << point;
+    }
+    if (!g_persp)
+        return;
     if (h > 0 && zz > 0)
         w = (unsigned int)(((long long)h * W_ONE * FINE) / zz);
     if (!w) w = 1;
@@ -543,13 +660,20 @@ static int g_shrink = 8;
 #define ADD_PRIM      0x00407EC9u   /* cdecl (ot entry, primitive, length): adds a primitive to a drawing list */
 #define CELL_SLOTS    65536u
 
-typedef struct { const unsigned char *prim; unsigned int xy[3]; } Cell;
+typedef struct {
+    const unsigned char *prim;
+    unsigned int xy[3];
+    int fine;                       /* duv holds what to add to each vertex's u, v, in 1/16 texel */
+    short duv[4][2];
+} Cell;
 static Cell g_cell[CELL_SLOTS];
 static int g_cells;                 /* bug.exe is patched */
 static int g_cells_ready;           /* and the renderer is hooked: the cells are not inset there */
 static int g_cell_parent;           /* the running subdivider got the inset copy */
 static unsigned int g_ncells;
 const unsigned char *g_prim;        /* the primitive the renderer is drawing (PreClipEntry) */
+
+#define CELL_XY(prim, j)  (*(const unsigned int *)((prim) + 0x08 + (j) * 0x0C))
 
 static Cell *CellSlot(const unsigned char *prim)
 {
@@ -564,6 +688,31 @@ static void CellPoints(const unsigned char *prim, unsigned int *xy)
     xy[2] = *(const unsigned int *)(prim + 0x2C);
 }
 
+/* The cell's exact u, v: each vertex's grid point is found by where it was drawn. */
+static void CellUV(Cell *c, const unsigned char *prim)
+{
+    int j, k, a;
+    c->fine = g_sub.on;
+    if (!c->fine)
+        return;
+    memset(c->duv, 0, sizeof c->duv);
+    for (j = 0; j < 4; j++)
+        for (a = 0; a < 2; a++) {
+            int best = UV_OFF + 1;       /* points clamped onto one screen point: the nearest u, v is the vertex's */
+            for (k = 0; k < GRID_POINTS; k++) {
+                int d;
+                if (!(g_sub.drawn >> k & 1) || g_sub.xy[k] != CELL_XY(prim, j))
+                    continue;
+                d = (Interpolate(0, k, g_sub.uv[0][a], g_sub.uv[1][a], g_sub.uv[2][a], g_sub.uv[3][a]) + 8) / 16
+                    - prim[0x0C + j * 0x0C + a] * 16;
+                if (abs(d) < abs(best))
+                    best = d;
+            }
+            if (abs(best) <= UV_OFF)
+                c->duv[j][a] = (short)best;
+        }
+}
+
 /* In place of the subdividers' calls that add a cell to the list. */
 void __cdecl __attribute__((force_align_arg_pointer)) AddCell(void *ot, unsigned char *prim, unsigned int len)
 {
@@ -571,6 +720,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) AddCell(void *ot, unsigned
         Cell *c = CellSlot(prim);
         c->prim = prim;
         CellPoints(prim, c->xy);
+        CellUV(c, prim);
     }
     ((void (__cdecl *)(void *, void *, unsigned int))ADD_PRIM)(ot, prim, len);
 }
@@ -608,6 +758,66 @@ const unsigned int * __cdecl __attribute__((force_align_arg_pointer)) InsetParen
     return copy;
 }
 
+/* Called before each subdivider (number 0 to 5: the first three build heightfield grids) with its 13 arguments: the
+ * parent's vertices and u, v are noted for the exact grid, and the 12th is replaced by the inset copy. */
+void __cdecl __attribute__((force_align_arg_pointer)) SubBegin(int number, unsigned int *args)
+{
+    static const unsigned char arg[4] = {2, 3, 0, 1};     /* the arguments of grid points 0, 4, 20, 24 */
+    const unsigned int *uv = (const unsigned int *)args[11];
+    int i, j, a;
+    g_sub.on = 0;
+    g_sub.drawn = 0;
+    if (g_finesub) {
+        g_sub.grid = (const short *)(number < 3 ? GRID_FIELD + ((args[5] - 0x89C180u) >> 2) * 200 : GRID_QUAD);
+        for (j = 0; j < 4; j++) {
+            const short *v = (const short *)args[arg[j]];
+            for (i = 0; i < 3; i++)
+                g_sub.corner[j][i] = v[i];
+        }
+        for (a = 0; a < 2; a++) {
+            int t[4], sum = 0;
+            for (i = 0; i < 4; i++) {                     /* the 13th argument is added to the first word */
+                t[i] = (int)((uv[i] + (i ? 0 : args[12])) >> a * 8 & 0xFF);
+                sum += t[i];
+            }
+            for (j = 0; j < 4; j++) {                     /* inset by UVShrink/16, as a whole polygon */
+                int u = t[arg[j]];
+                g_sub.uv[j][a] = u * 16 + (4 * u > sum ? -g_shrink : g_shrink);
+            }
+        }
+        g_sub.split = number % 3;
+        g_sub.on = 1;
+    }
+    args[11] = (unsigned int)(UINT_PTR)InsetParent(uv);
+}
+
+void __cdecl __attribute__((force_align_arg_pointer)) SubEnd(void)
+{
+    g_sub.on = 0;
+}
+
+/* A premultiplied cell's vertices get its exact u, v, found again by their screen points. */
+static void FineCellUV(ClipList *in, const int *w, int ox, int oy)
+{
+    const Cell *c;
+    int i, j;
+    if (!g_cells || !IsCell(g_prim))
+        return;
+    c = CellSlot(g_prim);
+    if (!c->fine)
+        return;
+    for (i = 0; i < in->n; i++) {
+        int *v = in->v + i * 8;
+        unsigned int xy = DepthKey(v[0] - ox, v[1] - oy);
+        for (j = 0; j < 4 && CELL_XY(g_prim, j) != xy; j++)
+            ;
+        if (j == 4)
+            continue;
+        v[3] += (int)((long long)c->duv[j][0] * w[i] / 16);
+        v[4] += (int)((long long)c->duv[j][1] * w[i] / 16);
+    }
+}
+
 /* Before the renderer clips a textured polygon: if every vertex has a depth, u and v become u * W, v * W. */
 void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void *out)
 {
@@ -633,6 +843,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
                 v[3] *= w[i];
                 v[4] *= w[i];
             }
+            FineCellUV(in, w, ox, oy);
             g_premultiplied = 1;
             g_hits++;
         }
@@ -1255,13 +1466,13 @@ static void QueueRejects(unsigned char **mem)
 }
 
 /* Second clamp family, on the locals unpacked from a primitive (subdivided polygons): x to -160..480, y to
- * -160..416; cmp and mov, the local's displacement varies. */
+ * -160..416 (FineSubdivision: -0x400..0x400); cmp and mov, the local's displacement varies. */
 static void QueueLocalClamps(void)
 {
     static const struct { int value; unsigned int count; } c[3] = {{0x1E0, 36}, {0x1A0, 36}, {-0xA0, 72}};
     unsigned char pat[7];
     unsigned int at[72], i, n;
-    int k, mov;
+    int k, mov, v;
     for (k = 0; k < 3; k++)
         for (mov = 0; mov < 2; mov++) {
             pat[0] = mov ? 0xC7 : 0x81;
@@ -1269,8 +1480,10 @@ static void QueueLocalClamps(void)
             pat[2] = 0;
             Put32(pat + 3, (unsigned int)c[k].value);
             n = Find("primitive clamp", pat, 7, 2, c[k].count, at);
+            /* fine subdivision: as far as whole polygons go, so a cell's edges are not bent */
+            v = g_finesub ? (c[k].value > 0 ? 0x400 : -0x400) : c[k].value;
             for (i = 0; i < n; i++)
-                Queue32(at[i] + 3, (unsigned int)(c[k].value * SUBPIXEL));
+                Queue32(at[i] + 3, (unsigned int)(v * SUBPIXEL));
         }
 }
 
@@ -1444,6 +1657,10 @@ static int PatchSubpixel(int wide, float k)
     VirtualProtect((void *)CODE_FIRST, CODE_END - CODE_FIRST, old, &old);
     g_hx = (int)(160.0f * SUBPIXEL / k + 0.5f);
     g_hy = 160 * SUBPIXEL;
+    if (g_finesub) {
+        g_cell_lo = -CLAMP_ALL;
+        g_cell_hi_x = g_cell_hi_y = CLAMP_ALL;
+    }
     HookCall(0x40B6EC, DRAW_OTAG, (const void *)DrawOTag3D);
     HookCall(0x40B743, DRAW_OTAG, (const void *)DrawOTag3D);
     FlushInstructionCache(GetCurrentProcess(), (void *)CODE_FIRST, CODE_END - CODE_FIRST);
@@ -1451,43 +1668,69 @@ static int PatchSubpixel(int wide, float k)
     return 1;
 }
 
+/* Which input globals the projection ending at "at" rotated: those of the last "imul reg,[V0, V1 or V2 x]". */
+static int InputSet(unsigned int at)
+{
+    static const unsigned int x[3] = {0x00AE5928u, 0x00AE5920u, 0x00AE5924u};
+    const unsigned char *a;
+    int i;
+    for (a = (const unsigned char *)(UINT_PTR)at - 7; a > (const unsigned char *)(UINT_PTR)at - 0x200; a--)
+        if (a[0] == 0x0F && a[1] == 0xAF && (a[2] & 0xC7) == 0x05)
+            for (i = 0; i < 3; i++)
+                if (!memcmp(a + 3, &x[i], 4))
+                    return i;
+    return -1;
+}
+
 /* The end of every projection, "mov eax,[CY]; add [SY],eax" (the x add comes just before), calls a stub that does
- * the same and then ProjectionEnd (fine camera, depth). The next instruction is a compare: the flags do not matter. */
+ * the same and then ProjectionEnd (fine camera and subdivision, depth), one stub per input set. The next instruction
+ * is a compare: the flags do not matter. */
 static int PatchProjectionEnd(void)
 {
     static const unsigned char pat[11] = {0xA1, 0xCC, 0x58, 0xAE, 0x00, 0x01, 0x05, 0x04, 0x59, 0xAE, 0x00};
-    unsigned int at[PROJ_SITES], i;
-    unsigned char *stub, *p;
-    int rel;
+    unsigned int at[PROJ_SITES], i, unknown = 0;
+    unsigned char *stubs, *stub[4], *p;
+    int rel, set;
     DWORD old;
     g_bad = NULL;
     if (!Find("projection end", pat, sizeof pat, -1, PROJ_SITES, at))
         return 0;
-    stub = p = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!stub || !VirtualProtect((void *)CODE_FIRST, CODE_END - CODE_FIRST, PAGE_EXECUTE_READWRITE, &old)) {
+    stubs = p = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!stubs || !VirtualProtect((void *)CODE_FIRST, CODE_END - CODE_FIRST, PAGE_EXECUTE_READWRITE, &old)) {
         g_bad = "code memory";
         return 0;
     }
-    memcpy(p, pat, sizeof pat); p += sizeof pat;
-    *p++ = 0x60;                                               /* pushad */
-    *p++ = 0xE8;                                               /* call ProjectionEnd */
-    rel = (int)((UINT_PTR)ProjectionEnd - (UINT_PTR)(p + 4));
-    memcpy(p, &rel, 4); p += 4;
-    *p++ = 0x61;                                               /* popad */
-    *p++ = 0xC3;
+    for (set = -1; set < 3; set++) {
+        stub[set + 1] = p;
+        memcpy(p, pat, sizeof pat); p += sizeof pat;
+        *p++ = 0x60;                                               /* pushad */
+        *p++ = 0x6A; *p++ = (unsigned char)set;                    /* push set */
+        *p++ = 0xE8;                                               /* call ProjectionEnd */
+        rel = (int)((UINT_PTR)ProjectionEnd - (UINT_PTR)(p + 4));
+        memcpy(p, &rel, 4); p += 4;
+        *p++ = 0x83; *p++ = 0xC4; *p++ = 0x04;                     /* add esp,4 */
+        *p++ = 0x61;                                               /* popad */
+        *p++ = 0xC3;
+    }
     g_npatch = 0;
-    for (i = 0; i < PROJ_SITES; i++)
-        QueueCall(at[i], stub, sizeof pat);
+    for (i = 0; i < PROJ_SITES; i++) {
+        set = InputSet(at[i]);
+        if (set < 0) unknown++;
+        QueueCall(at[i], stub[set + 1], sizeof pat);
+    }
     for (i = 0; i < g_npatch; i++)
         memcpy((void *)(UINT_PTR)g_patch[i].at, g_patch[i].bytes, g_patch[i].len);
     VirtualProtect((void *)CODE_FIRST, CODE_END - CODE_FIRST, old, &old);
     FlushInstructionCache(GetCurrentProcess(), (void *)CODE_FIRST, CODE_END - CODE_FIRST);
-    FlushInstructionCache(GetCurrentProcess(), stub, 4096);
+    FlushInstructionCache(GetCurrentProcess(), stubs, 4096);
+    if (unknown)
+        Log("Fine subdivision: the vertex of %u projections not identified, those keep whole view units", unknown);
     return 1;
 }
 
 /* The six subdividers: each is called once, with 13 arguments of which the 12th points to the parent's u, v (read
- * at "reads": "mov eax,[ebp+0x34]; mov eax,[eax]"), and adds its cells with AddPrim. All 16 calls or none. */
+ * at "reads": "mov eax,[ebp+0x34]; mov eax,[eax]"), and adds its cells with AddPrim. All 16 calls or none. Each call
+ * goes through a stub: SubBegin, the subdivider with a copy of the 13 arguments, SubEnd. */
 static int PatchCells(void)
 {
     static const struct { unsigned int call, target, reads; } sub[6] = {
@@ -1496,8 +1739,7 @@ static int PatchCells(void)
     static const unsigned int add[10] = {0x4179CC, 0x419BD8, 0x41A7B0, 0x41C79B, 0x41D373,
                                          0x41F941, 0x4222BB, 0x423038, 0x4259AC, 0x426729};
     static const unsigned char args[3] = {0x83, 0xC4, 0x34}, reads[5] = {0x8B, 0x45, 0x34, 0x8B, 0x00};
-    static const unsigned char load[5] = {0x8B, 0x44, 0x24, 0x30, 0x50};          /* mov eax,[esp+0x30]; push eax */
-    static const unsigned char store[7] = {0x83, 0xC4, 0x04, 0x89, 0x44, 0x24, 0x30};  /* add esp,4; mov back */
+    static const unsigned char push_arg[4] = {0xFF, 0x74, 0x24, 0x34};           /* push dword [esp+0x34] */
     unsigned char *stubs, *p;
     unsigned int i;
     int rel;
@@ -1513,13 +1755,23 @@ static int PatchCells(void)
         return 0;
     for (i = 0; i < 6; i++) {
         unsigned char *stub = p;
-        memcpy(p, load, sizeof load); p += sizeof load;
-        *p++ = 0xE8;                                               /* call InsetParent */
-        rel = (int)((UINT_PTR)InsetParent - (UINT_PTR)(p + 4));
+        unsigned int k;
+        *p++ = 0x8D; *p++ = 0x44; *p++ = 0x24; *p++ = 0x04;        /* lea eax,[esp+4]: the arguments */
+        *p++ = 0x50;                                               /* push eax */
+        *p++ = 0x6A; *p++ = (unsigned char)i;                      /* push number */
+        *p++ = 0xE8;                                               /* call SubBegin */
+        rel = (int)((UINT_PTR)SubBegin - (UINT_PTR)(p + 4));
         memcpy(p, &rel, 4); p += 4;
-        memcpy(p, store, sizeof store); p += sizeof store;
-        *p++ = 0xE9;                                               /* jmp to the subdivider */
+        *p++ = 0x83; *p++ = 0xC4; *p++ = 0x08;                     /* add esp,8 */
+        for (k = 0; k < 13; k++) {                                 /* the 13th first */
+            memcpy(p, push_arg, sizeof push_arg); p += sizeof push_arg;
+        }
+        *p++ = 0xE8;                                               /* call the subdivider */
         rel = (int)(sub[i].target - (UINT_PTR)(p + 4));
+        memcpy(p, &rel, 4); p += 4;
+        memcpy(p, args, sizeof args); p += sizeof args;            /* add esp,0x34 */
+        *p++ = 0xE9;                                               /* jmp SubEnd, which returns to the game */
+        rel = (int)((UINT_PTR)SubEnd - (UINT_PTR)(p + 4));
         memcpy(p, &rel, 4); p += 4;
         if (!HookCall(sub[i].call, sub[i].target, stub))
             return 0;                                              /* the hooked ones pass through: not ready */
@@ -1672,6 +1924,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         else
             Log("3dfx desktop check not as expected: left as it is");
         wide = PatchWide();
+        g_finesub = Wanted("FineSubdivision");
         switch (wide) {
         case 1:
             if (HookCall(0x40B769, DRAW_OTAG, (const void *)DrawOTag2D) + HookCall(0x47C300, DRAW_OTAG, (const void *)DrawOTag2D) +
@@ -1711,7 +1964,10 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         }
         {
             int fine = Wanted("FineCamera"), persp = Wanted("PerspectiveCorrect");
-            int ends = subpixel && (fine || (persp && limiter)) && PatchProjectionEnd();
+            int finesub = g_finesub, ends;
+            g_finesub = finesub && subpixel;
+            ends = subpixel && (fine || g_finesub || (persp && limiter)) && PatchProjectionEnd();
+            g_finesub = g_finesub && ends;
             g_persp = ends && persp && limiter;
             if (!persp)
                 Log("Perspective correction: off");
@@ -1730,14 +1986,25 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
                     PROJ_SITES);
             else
                 Log("Fine camera: code not as expected, the camera's fraction stays dropped");
+            g_cells = (g_persp || g_finesub) && PatchCells();
+            if (!g_persp)
+                Log("Subdivided polygons: need the perspective correction, their texture is left as it is");
+            else if (g_cells)
+                Log("Subdivided polygons: parent inset %d texel, cells not inset (6 subdividers, 10 cell calls)",
+                    g_shrink >= 8);
+            else
+                Log("Subdivided polygons: code not as expected, cells inset one by one as before");
+            if (!finesub)
+                Log("Fine subdivision: off");
+            else if (!subpixel)
+                Log("Fine subdivision: needs subpixel precision, grid points and rotations stay in whole units");
+            else if (!g_finesub)
+                Log("Fine subdivision: projection code not as expected, grid points and rotations stay in whole units");
+            else
+                Log("Fine subdivision: rotations with their fraction (%d projections), %s, cell clamps -0x400..0x400",
+                    PROJ_SITES, !g_cells ? "grid points as the game makes them (subdividers not as expected)" :
+                    g_persp ? "exact grid points and cell u, v (inset as whole polygons)" : "exact grid points");
         }
-        if (!g_persp)
-            Log("Subdivided polygons: need the perspective correction, left as they are");
-        else if ((g_cells = PatchCells()) != 0)
-            Log("Subdivided polygons: parent inset %d texel, cells not inset (6 subdividers, 10 cell calls)",
-                g_shrink >= 8);
-        else
-            Log("Subdivided polygons: code not as expected, cells inset one by one as before");
         if (!Wanted("SteadyCamera"))
             Log("Steady camera: off");
         else if (PatchSteadyCamera())
