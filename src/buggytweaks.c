@@ -123,6 +123,14 @@
  * shearing. (In the hub world's second area a car that looks parked creeps on and its wheels turn slowly, as on
  * PlayStation: that is kept.)
  *
+ * Exact cars. A projected point is kept as a whole number of subpixels (an eighth of an original unit, about 1.5
+ * pixels at 3840 wide), so as a wheel turned slowly each of its corners stepped at its own moment and the small wheel
+ * and its tread seemed to deform. The textured polygons added while a car is drawn (body, wheels, shadow) get their
+ * screen positions from their own projections' view coordinates, fraction kept: after the walk each batch vertex is
+ * moved by less than a subpixel or so from where the game had it (a vertex made by clipping by the mean of its edge's
+ * ends, at its place along the edge). The same point gives the same position in every polygon. Drawing only: the game's
+ * coordinates, tests and clipping are unchanged. Needs the perspective correction.
+ *
  * Start-up hang. The game creates a worker thread (FUN_00491880, start routine 0x491210) and may suspend it
  * (FUN_00491960, SuspendThread) right after. Under Wine a new thread first runs its start-up code holding the DLL
  * loader lock; suspended there, it kept the lock, and the main thread waited for it forever when it created the
@@ -151,7 +159,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.10.11"
+#define VERSION "0.10.12"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -512,7 +520,7 @@ static int Clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; 
 #define REC_WINDOW    128u                /* a subdivided polygon's 25 grid points, or a whole one's 4, and more */
 
 typedef struct { View view; unsigned int cell, w; } Record;   /* view.key: the point; cell: as a cell clamps it */
-typedef struct { const unsigned char *prim; unsigned int seq, frame; } Added;
+typedef struct { const unsigned char *prim; unsigned int seq, frame; int car; } Added;
 static Record g_rec[REC_SIZE];
 static unsigned int g_seq;                /* projections recorded so far */
 static Added g_added[65536];
@@ -531,12 +539,21 @@ static void RecordPut(unsigned int key, unsigned int cell, unsigned int w, const
     r->w = w;
 }
 
+static int g_cardraw;                     /* a car is being drawn */
+
 static void NoteAdded(const unsigned char *prim)
 {
     Added *a = &g_added[((UINT_PTR)prim >> 4) & 65535u];
     a->prim = prim;
     a->seq = g_seq;
     a->frame = g_frame;
+    a->car = g_cardraw;
+}
+
+static int AddedByCar(const unsigned char *prim)
+{
+    const Added *a = &g_added[((UINT_PTR)prim >> 4) & 65535u];
+    return a->prim == prim && g_frame - a->frame <= 1 && a->car;
 }
 
 /* The projection of the vertex drawn at "key" that was made for this primitive: the last one before it was added. */
@@ -570,11 +587,12 @@ unsigned int __cdecl __attribute__((force_align_arg_pointer)) AddPrim(unsigned i
  * car is drawn are noted, so its polygons are known again in the renderer. Needs SteadyCars (its draw hooks). */
 #define CAR_POINTS    16384u
 static struct { unsigned int key, frame; } g_carpt[CAR_POINTS];
-static int g_cardraw;                                   /* a car is being drawn */
 static struct {
     unsigned int export[4], exact, missed, ambiguous, rebuilt;
     double spread;                                      /* largest W ratio within one polygon, - 1 */
     double len_lo, len_hi, skew;                        /* wheel matrices: drawn / game row length; game's skew */
+    unsigned int smooth;                                /* polygons given exact screen positions */
+    double moved;                                       /* and the farthest a vertex was moved, in subpixels */
 } g_carlog = {.len_lo = 1e9};
 
 static void CarPointPut(unsigned int key)
@@ -882,7 +900,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) ProjectionEnd(int set)
 #define GV_OOW0       0x2Cu
 
 typedef struct { int *v; short n; } ClipList;
-typedef struct { unsigned short poly, n; int w[16]; } Corrected;
+typedef struct { unsigned short poly, n; int w[16]; int exact; float dx[16], dy[16]; } Corrected;
 
 static Corrected g_corr[R3_MAX_POLYS];
 static unsigned int g_ncorr;
@@ -1153,6 +1171,7 @@ static void FineCellUV(ClipList *in, const int *w, int ox, int oy)
 
 /* Near clipping (see the top). The renderer's quads arrive as a ring split along vertices 0 and 2. */
 #define NEAR_MAX      8             /* a quad clipped by one plane, with the diagonal's cut: 6 */
+static int g_clip[4];               /* the screen rectangle of the 3D: min x, y, max x, y, in ClipList units */
 typedef struct { double p[3], a[5]; } Point;       /* view coordinates; u, v, r, g, b */
 
 /* Where the edge from "back" (behind the plane) to "front" crosses it; always that way round, so the polygons on both
@@ -1202,6 +1221,73 @@ static void ChooseViews(int n, const View *cand[4][VIEW_CANDS], const int *count
             memcpy(chosen, v, n * sizeof *v);
         }
     }
+}
+
+/* Exact cars (see the top): the car polygon being clipped, its vertices as ints (ClipList units) and what to add to
+ * each to get the position its view coordinates project to. */
+#define EXACT_OFF     1.5           /* subpixels: the int is a truncation; farther it was clamped or drawn elsewhere */
+typedef struct { int n, d0, d1; int x[NEAR_MAX], y[NEAR_MAX]; float dx[NEAR_MAX], dy[NEAR_MAX]; } Exact;
+static Exact g_exact;               /* n 0: none */
+static int g_exactcars;             /* INI ExactCars */
+static int g_carpoly;               /* the polygon being clipped is a car's and gets exact positions */
+
+/* Vertex i of g_exact: drawn at the int point (x, y), its view coordinates v (any unit) and the screen centre cx, cy;
+ * the screen offset ox, oy is part of x, y. */
+static void ExactVertex(int i, int x, int y, const double *v, int cx, int cy, int ox, int oy)
+{
+    double dx = 0.0, dy = 0.0;
+    if (v[2] > 0.0) {
+        dx = (cx + ox - x) + g_hx * v[0] / v[2];
+        dy = (cy + oy - y) + g_hy * v[1] / v[2];
+        if (fabs(dx) > EXACT_OFF || fabs(dy) > EXACT_OFF)
+            dx = dy = 0.0;
+    }
+    g_exact.x[i] = x;
+    g_exact.y[i] = y;
+    g_exact.dx[i] = (float)dx;
+    g_exact.dy[i] = (float)dy;
+}
+
+/* What to add to the clipped vertex at (x, y): a vertex of the polygon takes its own, a point cut on an edge (or on
+ * the quad's diagonal) the two ends' at its place between them. */
+static void ExactDelta(int x, int y, float *dx, float *dy)
+{
+    const Exact *e = &g_exact;
+    double best = 4.0, bt = 0.0;        /* within 2 subpixels of an edge */
+    int i, a = -1, b = -1;
+    *dx = *dy = 0.0f;
+    for (i = 0; i < e->n && a < 0; i++)
+        if (e->x[i] == x && e->y[i] == y)
+            a = b = i;
+    for (i = 0; b != a || a < 0; i++) {
+        int from, to;
+        double ex, ey, len, t, px, py;
+        if (i > e->n)                   /* the n edges, then the diagonal */
+            break;
+        from = i < e->n ? i : e->d0;
+        to = i < e->n ? (i + 1) % e->n : e->d1;
+        if (from < 0 || to < 0)
+            continue;
+        ex = e->x[to] - e->x[from];
+        ey = e->y[to] - e->y[from];
+        len = ex * ex + ey * ey;
+        t = len > 0.0 ? ((x - e->x[from]) * ex + (y - e->y[from]) * ey) / len : 0.0;
+        t = t < 0.0 ? 0.0 : t > 1.0 ? 1.0 : t;
+        px = e->x[from] + t * ex - x;
+        py = e->y[from] + t * ey - y;
+        if (px * px + py * py < best) {
+            best = px * px + py * py;
+            bt = t;
+            a = from;
+            b = to;
+        }
+    }
+    if (a < 0)
+        return;
+    if (x > g_clip[0] && x < g_clip[2])          /* a point on a screen edge stays on it */
+        *dx = (float)(e->dx[a] + bt * (e->dx[b] - e->dx[a]));
+    if (y > g_clip[1] && y < g_clip[3])
+        *dy = (float)(e->dy[a] + bt * (e->dy[b] - e->dy[a]));
 }
 
 /* The polygon to draw instead of "in", when one of its vertices is not drawn where it belongs; NULL to keep "in".
@@ -1311,6 +1397,13 @@ static ClipList *NearPolygon(const ClipList *in, const Record *const *own, int o
         v[4] = (int)(q[i].a[1] * w);
         for (k = 2; k < 5; k++)
             v[3 + k] = (int)(q[i].a[k] + 0.5);
+        if (g_carpoly)
+            ExactVertex(i, v[0], v[1], q[i].p, view[0]->cx, view[0]->cy, ox, oy);
+    }
+    if (g_carpoly) {
+        g_exact.n = m;
+        g_exact.d0 = *d0;
+        g_exact.d1 = *d1;
     }
     list.v = out[1];
     list.n = (short)m;
@@ -1321,7 +1414,6 @@ static ClipList *NearPolygon(const ClipList *in, const Record *const *own, int o
 typedef struct { double c[8]; int diag; } Corner;
 #define RING_MAX      32            /* a ring of 6 against 4 edges, even a concave one */
 #define BATCH_VERTS   16            /* vertices of a batch polygon */
-static int g_clip[4];               /* the screen rectangle of the 3D: min x, y, max x, y, in ClipList units */
 
 static int ClipEdge(const Corner *in, int n, int axis, int high, double bound, Corner *out)
 {
@@ -1507,6 +1599,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
     unsigned int site = (const unsigned char *)__builtin_return_address(0) - 5 - g_r3;
     g_premultiplied = 0;
     g_zk = 0.0;
+    g_exact.n = g_carpoly = 0;
     if (g_in3d && in->n > 0 && in->n <= 4 && g_ncorr < R3_MAX_POLYS &&
         *(unsigned int *)(g_r3 + R3_BATCH_N) < R3_MAX_POLYS) {
         int ox = *(short *)(g_r3 + R3_OFS_X), oy = *(short *)(g_r3 + R3_OFS_X + 4);
@@ -1522,6 +1615,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
             own[i] = OwnRecord(g_prim, DepthKey(in->v[i * 8] - ox, in->v[i * 8 + 1] - oy));
             CountOwn(own[i], DepthKey(in->v[i * 8] - ox, in->v[i * 8 + 1] - oy));
         }
+        g_carpoly = g_exactcars && AddedByCar(g_prim);
         poly = g_nearclip ? NearPolygon(in, own, ox, oy, &d0, &d1, seen, &known) : NULL;
         if (poly) {
             g_carlog.rebuilt += car;
@@ -1570,6 +1664,19 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
                     ;
                 if (i == in->n)
                     g_zk = 1.0;
+            }
+            if (g_carpoly) {
+                for (i = 0; i < in->n; i++) {
+                    int *v = in->v + i * 8;
+                    double view[3] = {0.0, 0.0, 0.0};
+                    for (int k = 0; own[i] && k < 3; k++)
+                        view[k] = own[i]->view.v[k];
+                    ExactVertex(i, v[0], v[1], view, own[i] ? own[i]->view.cx : 0, own[i] ? own[i]->view.cy : 0,
+                                ox, oy);
+                }
+                g_exact.n = in->n;
+                g_exact.d0 = in->n == 4 ? 0 : -1;
+                g_exact.d1 = in->n == 4 ? 2 : -1;
             }
             Premultiply(in, w);
             FineCellUV(in, w, ox, oy);
@@ -1838,11 +1945,22 @@ void __cdecl __attribute__((force_align_arg_pointer)) Shrink(int n)
     c->n = (unsigned short)n;
     for (i = 0; i < n; i++)
         c->w[i] = v[i * 8 + 2] > 0 ? v[i * 8 + 2] : 1;
+    c->exact = g_exact.n > 0;
+    if (!c->exact)
+        return;
+    g_carlog.smooth++;
+    for (i = 0; i < n; i++) {
+        ExactDelta(v[i * 8], v[i * 8 + 1], &c->dx[i], &c->dy[i]);
+        if (fabs(c->dx[i]) > g_carlog.moved) g_carlog.moved = fabs(c->dx[i]);
+        if (fabs(c->dy[i]) > g_carlog.moved) g_carlog.moved = fabs(c->dy[i]);
+    }
 }
 
-/* After the walk: the batch polygons hold s = u * W; Glide wants s = u * oow, with oow <= 1. */
+/* After the walk, while the scale is still the 3D's: the batch polygons hold s = u * W; Glide wants s = u * oow, with
+ * oow <= 1. A car's vertices also move to their exact screen positions (x, y at GrVertex +0, +4). */
 static void FinishPerspective(unsigned char *b)
 {
+    double sx = *(double *)(b + R3_SCALE_X), sy = *(double *)(b + R3_SCALE_Y);
     unsigned int i;
     int j;
     for (i = 0; i < g_ncorr; i++) {
@@ -1863,6 +1981,10 @@ static void FinishPerspective(unsigned char *b)
             *(float *)(gv + GV_TOW) *= scale;
             *(float *)(gv + GV_OOW) = oow;
             *(float *)(gv + GV_OOW0) = oow;
+            if (c->exact) {
+                *(float *)gv = (float)(*(float *)gv + c->dx[j] * sx);
+                *(float *)(gv + 4) = (float)(*(float *)(gv + 4) + c->dy[j] * sy);
+            }
         }
     }
 }
@@ -1914,9 +2036,10 @@ static void LogCars(void)
         since = now;
         Log("TEMP car polygons, second %d: GT3 %u, GT4 %u, FT3 %u, FT4 %u: %u exact, %u missed, %u ambiguous, "
             "%u near-clipped; W differs within one polygon by up to %.1f%%; wheel matrices drawn/game length "
-            "%.4f..%.4f, game skew %.4f", lines, g_carlog.export[0], g_carlog.export[1], g_carlog.export[2],
-            g_carlog.export[3], g_carlog.exact, g_carlog.missed, g_carlog.ambiguous, g_carlog.rebuilt,
-            g_carlog.spread * 100.0, g_carlog.len_lo, g_carlog.len_hi, g_carlog.skew);
+            "%.4f..%.4f, game skew %.4f; %u at exact positions (moved up to %.2f subpixels)", lines,
+            g_carlog.export[0], g_carlog.export[1], g_carlog.export[2], g_carlog.export[3], g_carlog.exact,
+            g_carlog.missed, g_carlog.ambiguous, g_carlog.rebuilt, g_carlog.spread * 100.0, g_carlog.len_lo,
+            g_carlog.len_hi, g_carlog.skew, g_carlog.smooth, g_carlog.moved);
         memset(&g_carlog, 0, sizeof g_carlog);
         g_carlog.len_lo = 1e9;
     }
@@ -2355,12 +2478,20 @@ static void CarAdvance(SteadyCarPose *s, const int *now, int n, const short *m)
     s->have = 1;
 }
 
+static int g_steadycars;            /* INI SteadyCars; the draw hooks also serve ExactCars alone */
+
 /* In place of the calls that draw a car. */
 void __cdecl __attribute__((force_align_arg_pointer)) SteadyCar(unsigned char *cam, unsigned char *car)
 {
     SteadyCarPose *s = CarSlot(car);
     int *at[CAR_INTS], now[CAR_INTS], n, i;
     short *m[CAR_SHORTS], mnow[CAR_SHORTS];
+    if (!g_steadycars) {                 /* only marks the car's polygons */
+        g_cardraw = 1;
+        ((void (__cdecl *)(void *, void *))CAR_DRAW)(cam, car);
+        g_cardraw = 0;
+        return;
+    }
     n = CarFields(car, at, m);
     for (i = 0; i < n; i++)
         now[i] = *at[i];
@@ -3237,12 +3368,26 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             Log("Steady camera: the 3D is drawn from the mean of the last two camera poses (drawing only)");
         else
             Log("Steady camera: frame code not as expected, camera left as it is");
-        if (!Wanted("SteadyCars"))
-            Log("Steady cars: off");
-        else if (PatchSteadyCars())
-            Log("Steady cars: each car is drawn from the mean of its last two poses (4 draw calls, drawing only)");
-        else
-            Log("Steady cars: car drawing calls not as expected, cars left as they are");
+        {
+            int steady = Wanted("SteadyCars"), exact = Wanted("ExactCars");
+            int hooked = (steady || (exact && g_persp)) && PatchSteadyCars();
+            g_steadycars = steady && hooked;
+            g_exactcars = exact && g_persp && hooked;
+            if (!steady)
+                Log("Steady cars: off");
+            else if (hooked)
+                Log("Steady cars: each car is drawn from the mean of its last two poses (4 draw calls, drawing only)");
+            else
+                Log("Steady cars: car drawing calls not as expected, cars left as they are");
+            if (!exact)
+                Log("Exact cars: off");
+            else if (!g_persp)
+                Log("Exact cars: needs the perspective correction, cars stay on whole subpixels");
+            else if (hooked)
+                Log("Exact cars: textured car polygons are drawn at exact screen positions (drawing only)");
+            else
+                Log("Exact cars: car drawing calls not as expected, cars stay on whole subpixels");
+        }
         if (PatchWorker())
             Log("Start-up: worker thread suspended only after its start-up (no hang)");
         else
