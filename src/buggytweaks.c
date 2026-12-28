@@ -47,6 +47,13 @@
  * renderer's UV shrink is done in the same terms, and after the walk each vertex gets oow = W for Glide. Polygons
  * with an unknown or ambiguous vertex stay affine. Needs Subpixel and the frame limiter patch (it counts frames).
  *
+ * Subdivided polygons. The game cuts a polygon near the camera into 4x4 cells (six subdividers), and the renderer
+ * moved each cell's u, v 1 texel towards the cell's own centre: the texture did not go on from cell to cell (a broken
+ * mosaic on near walls). Without any inset, bilinear filtering shows lines of the neighbouring image. The mod hands
+ * each subdivider a copy of the parent's four u, v already moved 1 texel towards the parent's centre, as the renderer
+ * does to a polygon left whole, notes the cells the subdivider adds to the list, and the renderer leaves their u, v
+ * as they are. Needs the perspective correction's renderer hooks.
+ *
  * Start-up hang. The game creates a worker thread (FUN_00491880, start routine 0x491210) and may suspend it
  * (FUN_00491960, SuspendThread) right after. Under Wine a new thread first runs its start-up code holding the DLL
  * loader lock; suspended there, it kept the lock, and the main thread waited for it forever when it created the
@@ -58,7 +65,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.8.0"
+#define VERSION "0.8.5"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -297,6 +304,8 @@ static int HookCall(unsigned int site, unsigned int target, const void *to)
 #define R3_CLIP_MAX   0x59FD3Cu     /* int32 x, y */
 
 static int g_hy = 160 * SUBPIXEL;   /* H * S for the screen y */
+static int g_znear = 80;            /* near branch: drawn as if at max(z, this) instead of at H (INI NearPlane) */
+static int g_zdiv;                  /* scratch of the near stub */
 
 /* Perspective correction: the depths of the projected points */
 #define VIEW_Z        0x00AE58C4u
@@ -365,7 +374,9 @@ void __cdecl __attribute__((force_align_arg_pointer)) RecordDepth(void)
     int h = *(volatile int *)PROJ_H, z = *(volatile int *)VIEW_Z;
     int cx = Clamp(x, -160 * SUBPIXEL, 480 * SUBPIXEL), cy = Clamp(y, -160 * SUBPIXEL, 416 * SUBPIXEL);
     unsigned int w = W_ONE;
-    if (z > h && h > 0)                                  /* else the near branch: not divided by z */
+    if (z <= h && h > 0)                                 /* the near branch draws it at max(z, g_znear) */
+        w = (unsigned int)(((long long)h * W_ONE) / (z > g_znear ? z : g_znear));
+    else if (h > 0)                                  /* else the near branch: not divided by z */
         w = (unsigned int)(((long long)h * W_ONE) / z);
     if (!w) w = 1;
     DepthPut(DepthKey(x, y), w);
@@ -392,6 +403,79 @@ static int g_persp;                 /* bug.exe records the depths */
 static int g_in3d, g_premultiplied;
 static unsigned char *g_r3;
 static unsigned int g_hits, g_misses, g_ambiguous;
+/* Texture inset of whole corrected polygons, in 1/16 texel (INI UVShrink). The renderer moves every u, v one texel
+ * towards the polygon's centre so bilinear filtering does not pick up the next image in the texture page; half a
+ * texel is what the filter needs, and a whole one squeezes small polygons visibly. */
+static int g_shrink = 8;
+
+/* Subdivided polygons: the cells, found again in the renderer by their address and screen points */
+#define ADD_PRIM      0x00407EC9u   /* cdecl (ot entry, primitive, length): adds a primitive to a drawing list */
+#define CELL_SLOTS    65536u
+
+typedef struct { const unsigned char *prim; unsigned int xy[3]; } Cell;
+static Cell g_cell[CELL_SLOTS];
+static int g_cells;                 /* bug.exe is patched */
+static int g_cells_ready;           /* and the renderer is hooked: the cells are not inset there */
+static int g_cell_parent;           /* the running subdivider got the inset copy */
+static unsigned int g_ncells;
+const unsigned char *g_prim;        /* the primitive the renderer is drawing (PreClipEntry) */
+
+static Cell *CellSlot(const unsigned char *prim)
+{
+    return &g_cell[((UINT_PTR)prim >> 4) & (CELL_SLOTS - 1)];
+}
+
+/* A textured gouraud quad: x, y of its vertices 0, 1 and 3 (the renderer does not change them). */
+static void CellPoints(const unsigned char *prim, unsigned int *xy)
+{
+    xy[0] = *(const unsigned int *)(prim + 0x08);
+    xy[1] = *(const unsigned int *)(prim + 0x14);
+    xy[2] = *(const unsigned int *)(prim + 0x2C);
+}
+
+/* In place of the subdividers' calls that add a cell to the list. */
+void __cdecl __attribute__((force_align_arg_pointer)) AddCell(void *ot, unsigned char *prim, unsigned int len)
+{
+    if (g_cell_parent) {
+        Cell *c = CellSlot(prim);
+        c->prim = prim;
+        CellPoints(prim, c->xy);
+    }
+    ((void (__cdecl *)(void *, void *, unsigned int))ADD_PRIM)(ot, prim, len);
+}
+
+static int IsCell(const unsigned char *prim)
+{
+    const Cell *c = CellSlot(prim);
+    unsigned int xy[3];
+    if (c->prim != prim)
+        return 0;
+    CellPoints(prim, xy);
+    return !memcmp(xy, c->xy, sizeof xy);
+}
+
+/* Called before each subdivider with the parent's four u, v words (u in the low byte, v above it, CLUT or texture
+ * page in the high half): returns the words the subdivider shall use. */
+const unsigned int * __cdecl __attribute__((force_align_arg_pointer)) InsetParent(const unsigned int *uv)
+{
+    static unsigned int copy[4];
+    int i, shift, sum;
+    g_cell_parent = g_cells_ready;
+    if (!g_cell_parent || g_shrink < 8)              /* the bytes hold whole texels: UVShrink rounded to 0 or 1 */
+        return uv;
+    memcpy(copy, uv, sizeof copy);
+    for (shift = 0; shift <= 8; shift += 8) {
+        for (i = 0, sum = 0; i < 4; i++)
+            sum += (uv[i] >> shift) & 0xFF;
+        for (i = 0; i < 4; i++) {                    /* as the renderer: 1 towards the mean, + on a tie */
+            int t = (uv[i] >> shift) & 0xFF;
+            if (4 * t > sum) t--;
+            else if (t < 255) t++;
+            copy[i] = (copy[i] & ~(0xFFu << shift)) | (unsigned int)t << shift;
+        }
+    }
+    return copy;
+}
 
 /* Before the renderer clips a textured polygon: if every vertex has a depth, u and v become u * W, v * W. */
 void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void *out)
@@ -425,15 +509,21 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
     ((void (__cdecl *)(ClipList *, void *))(g_r3 + R3_CLIP_Y))(in, out);
 }
 
+/* The renderer's draw functions hold their primitive in esi when they call the clipper. */
+void PreClipEntry(void);
+__asm__(".text\n\t.globl _PreClipEntry\n_PreClipEntry:\n\tmovl %esi, _g_prim\n\tjmp _PreClip\n");
+
 /* The renderer's UV shrink, on u * W and v * W; the clipped vertices' W are kept for the batch polygon. */
 void __cdecl __attribute__((force_align_arg_pointer)) Shrink(int n)
 {
     int *v = (int *)(g_r3 + R3_CLIPPED);
     Corrected *c;
     float u_mean = 0.0f, v_mean = 0.0f;
-    int i;
+    int i, cell = g_in3d && g_cells && IsCell(g_prim);
+    if (cell) g_ncells++;                                /* its u, v already follow the inset parent */
     if (!g_premultiplied || n <= 0 || n > 16) {          /* n <= 8 after clipping a quad */
-        ((void (__cdecl *)(int))(g_r3 + R3_SHRINK))(n);
+        if (!cell)
+            ((void (__cdecl *)(int))(g_r3 + R3_SHRINK))(n);
         return;
     }
     g_premultiplied = 0;
@@ -450,8 +540,9 @@ void __cdecl __attribute__((force_align_arg_pointer)) Shrink(int n)
     v_mean /= (float)n;
     for (i = 0; i < n; i++) {
         int *p = v + i * 8, w = c->w[i];
-        p[3] += (float)p[3] / (float)w > u_mean ? -w : w;
-        p[4] += (float)p[4] / (float)w > v_mean ? -w : w;
+        int d = cell ? 0 : (int)((long long)w * g_shrink / 16);
+        p[3] += (float)p[3] / (float)w > u_mean ? -d : d;
+        p[4] += (float)p[4] / (float)w > v_mean ? -d : d;
     }
 }
 
@@ -486,7 +577,7 @@ static int HookRenderer(unsigned char *b)
     g_r3 = b;
     if (b == refused)
         return 0;
-    if (base + clip[0] + 5 + *(int *)(b + clip[0] + 1) == (unsigned int)(UINT_PTR)PreClip)
+    if (base + clip[0] + 5 + *(int *)(b + clip[0] + 1) == (unsigned int)(UINT_PTR)PreClipEntry)
         return 1;
     for (i = 0; i < 4; i++)
         if (b[clip[i]] != 0xE8 || clip[i] + 5 + *(int *)(b + clip[i] + 1) != R3_CLIP_Y ||
@@ -494,7 +585,7 @@ static int HookRenderer(unsigned char *b)
             break;
     if (i == 4)
         for (i = 0; i < 4; i++)
-            if (!HookCall(base + clip[i], base + R3_CLIP_Y, (const void *)PreClip) ||
+            if (!HookCall(base + clip[i], base + R3_CLIP_Y, (const void *)PreClipEntry) ||
                 !HookCall(base + shrink[i], base + R3_SHRINK, (const void *)Shrink))
                 break;
     if (i != 4) {      /* a half-hooked renderer stays correct: PreClip and Shrink pass through outside g_in3d */
@@ -519,11 +610,19 @@ static void LogPerspective(void)
     else if (now - since >= 1000) {
         lines++;
         since = now;
-        Log("Perspective correction, second %d: %u polygons corrected, %u missed, %u ambiguous", lines, g_hits,
-            g_misses, g_ambiguous);
-        g_hits = g_misses = g_ambiguous = 0;
+        Log("Perspective correction, second %d: %u polygons corrected, %u missed, %u ambiguous, %u cells", lines,
+            g_hits, g_misses, g_ambiguous, g_ncells);
+        g_hits = g_misses = g_ambiguous = g_ncells = 0;
     }
 }
+
+/* Field of view: on a very wide screen Hor+ opens the horizontal view a lot (139 degrees at 32:9), and the edges
+ * of the picture are magnified up to 8 times (walls alongside the car smear and seem to bend as they pass). INI
+ * MaxFOV caps the horizontal angle by zooming the drawn 3D picture around the screen centre (drawing only: the
+ * game still culls and plays as before; the HUD is not zoomed). */
+#define CENTRE_X      0x00AE58C8u   /* the screen centre the projection adds (x S with subpixel precision) */
+#define CENTRE_Y      0x00AE58CCu
+static double g_zoom = 1.0;
 
 void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
 {
@@ -544,18 +643,20 @@ void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
     clip[1] = (int *)(b + R3_CLIP_MIN + 4);
     clip[2] = (int *)(b + R3_CLIP_MAX);
     clip[3] = (int *)(b + R3_CLIP_MAX + 4);
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < 2; i++) {             /* out = (x + ofs) * scale: zoomed, ((x - c) * z + c + ofs) * scale */
+        int c = *(volatile int *)(i ? CENTRE_Y : CENTRE_X);
         old_scale[i] = *scale[i];
         old_ofs[i] = *ofs[i];
-        *scale[i] = old_scale[i] / SUBPIXEL;
-        *ofs[i] = (short)(old_ofs[i] * SUBPIXEL);
+        *scale[i] = old_scale[i] * g_zoom / SUBPIXEL;
+        *ofs[i] = (short)floor((c + old_ofs[i] * SUBPIXEL) / g_zoom - c + 0.5);
     }
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < 4; i++) {             /* the clip rectangle is in x + ofs units too */
         old_clip[i] = *clip[i];
-        *clip[i] = old_clip[i] * SUBPIXEL;
+        *clip[i] = (int)floor(old_clip[i] * SUBPIXEL / g_zoom + 0.5);
     }
     g_ncorr = 0;
     g_in3d = g_persp && HookRenderer(b);
+    g_cells_ready = g_cells && g_in3d;
     ((void (__cdecl *)(void *))DRAW_OTAG)(ot);
     if (g_in3d) {
         g_in3d = g_premultiplied = 0;
@@ -658,10 +759,11 @@ static void QueueProjection(int wide)
         Queue32(at[i] + 1, (unsigned int)(UINT_PTR)&g_hy);
 }
 
-/* Near branch (Z <= H): the view x, y are stored as screen coordinates, unprojected. They get the same scale as
- * projected points: x * g_hx / 160 (S and the Hor+ factor; without /k the nearest polygons, just behind and below
- * the car, stretched sideways against their projected neighbours), y * S. */
-static const int g_160 = 160;
+/* Near branch (Z <= H): the game stores the view x, y unprojected, as if the point were at z = H, even behind the
+ * camera. With Hor+ such points are visible far more often (walls and ground alongside the car), and as the car
+ * moves they stay put while their neighbours move: the polygons bend. For drawing only, they are now projected at
+ * z' = max(z, NearPlane): x * g_hx / z', y * g_hy / z' (equal to the old values at z = H, so no seam there). The
+ * game's own test and its stored z stay as they were (draw order, subdivision and the rest of its logic). */
 static void QueueNear(unsigned char **mem)
 {
     unsigned char pat[20] = {0xA1, 0, 0, 0, 0, 0xA3, 0, 0, 0, 0, 0xA1, 0, 0, 0, 0, 0xA3};
@@ -674,14 +776,19 @@ static void QueueNear(unsigned char **mem)
     Put32(pat + 11, VIEW_Y);
     Put32(pat + 16, SCR_SY);
     *p++ = 0x52;                                               /* push edx */
-    *p++ = 0xA1; Put32(p, view[0]); p += 4;                    /* mov eax,[VX] */
-    *p++ = 0xF7; *p++ = 0x2D; Put32(p, (unsigned int)(UINT_PTR)&g_hx); p += 4;   /* imul dword [g_hx] */
-    *p++ = 0xF7; *p++ = 0x3D; Put32(p, (unsigned int)(UINT_PTR)&g_160); p += 4;  /* idiv dword [160] */
+    *p++ = 0xA1; Put32(p, VIEW_Z); p += 4;                     /* mov eax,[VZ] */
+    *p++ = 0x3B; *p++ = 0x05; Put32(p, (unsigned int)(UINT_PTR)&g_znear); p += 4;  /* cmp eax,[g_znear] */
+    *p++ = 0x7D; *p++ = 0x05;                                  /* jge +5 */
+    *p++ = 0xA1; Put32(p, (unsigned int)(UINT_PTR)&g_znear); p += 4;               /* mov eax,[g_znear] */
+    *p++ = 0xA3; Put32(p, (unsigned int)(UINT_PTR)&g_zdiv); p += 4;                /* mov [g_zdiv],eax */
+    for (i = 0; i < 2; i++) {
+        *p++ = 0xA1; Put32(p, view[i]); p += 4;                /* mov eax,[V] */
+        *p++ = 0xF7; *p++ = 0x2D;                              /* imul dword [g_hx or g_hy] */
+        Put32(p, (unsigned int)(UINT_PTR)(i ? &g_hy : &g_hx)); p += 4;
+        *p++ = 0xF7; *p++ = 0x3D; Put32(p, (unsigned int)(UINT_PTR)&g_zdiv); p += 4;  /* idiv dword [g_zdiv] */
+        *p++ = 0xA3; Put32(p, scr[i]); p += 4;                 /* mov [S],eax */
+    }
     *p++ = 0x5A;                                               /* pop edx */
-    *p++ = 0xA3; Put32(p, scr[0]); p += 4;                     /* mov [SX],eax */
-    *p++ = 0xA1; Put32(p, view[1]); p += 4;                    /* mov eax,[VY] */
-    *p++ = 0x6B; *p++ = 0xC0; *p++ = SUBPIXEL;                 /* imul eax,eax,S */
-    *p++ = 0xA3; Put32(p, scr[1]); p += 4;                     /* mov [SY],eax */
     *p++ = 0xA1; Put32(p, VIEW_Y); p += 4;                     /* eax = VY, as the game's code leaves it */
     *p++ = 0xC3;
     *mem = p;
@@ -920,9 +1027,9 @@ static void QueueScreenUnits(unsigned char **mem)
     *mem = p;
 }
 
-static int CallsDrawOTag(unsigned int site)
+static int Calls(unsigned int site, unsigned int target)
 {
-    return *(unsigned char *)site == 0xE8 && site + 5 + *(int *)(site + 1) == DRAW_OTAG;
+    return *(unsigned char *)site == 0xE8 && site + 5 + *(int *)(site + 1) == target;
 }
 
 /* k: the wide screen's widening of x, 1 without it. */
@@ -945,7 +1052,7 @@ static int PatchSubpixel(int wide, float k)
     QueueBounds();
     QueueCameraReads(&p);
     QueueScreenUnits(&p);
-    if (!CallsDrawOTag(0x40B6EC) || !CallsDrawOTag(0x40B743))
+    if (!Calls(0x40B6EC, DRAW_OTAG) || !Calls(0x40B743, DRAW_OTAG))
         if (!g_bad) g_bad = "3D list calls";
     if (!g_bad && !VirtualProtect((void *)CODE_FIRST, CODE_END - CODE_FIRST, PAGE_EXECUTE_READWRITE, &old))
         g_bad = "code not writable";
@@ -997,6 +1104,51 @@ static int PatchPerspective(void)
     VirtualProtect((void *)CODE_FIRST, CODE_END - CODE_FIRST, old, &old);
     FlushInstructionCache(GetCurrentProcess(), (void *)CODE_FIRST, CODE_END - CODE_FIRST);
     FlushInstructionCache(GetCurrentProcess(), stub, 4096);
+    return 1;
+}
+
+/* The six subdividers: each is called once, with 13 arguments of which the 12th points to the parent's u, v (read
+ * at "reads": "mov eax,[ebp+0x34]; mov eax,[eax]"), and adds its cells with AddPrim. All 16 calls or none. */
+static int PatchCells(void)
+{
+    static const struct { unsigned int call, target, reads; } sub[6] = {
+        {0x410BB8, 0x415AA4, 0x416021}, {0x411BB5, 0x4179EA, 0x418200}, {0x412BF6, 0x41A7CE, 0x41AFE7},
+        {0x413C42, 0x41D391, 0x41DDF5}, {0x414B26, 0x41F95F, 0x42073E}, {0x415A3D, 0x423056, 0x423E2F}};
+    static const unsigned int add[10] = {0x4179CC, 0x419BD8, 0x41A7B0, 0x41C79B, 0x41D373,
+                                         0x41F941, 0x4222BB, 0x423038, 0x4259AC, 0x426729};
+    static const unsigned char args[3] = {0x83, 0xC4, 0x34}, reads[5] = {0x8B, 0x45, 0x34, 0x8B, 0x00};
+    static const unsigned char load[5] = {0x8B, 0x44, 0x24, 0x30, 0x50};          /* mov eax,[esp+0x30]; push eax */
+    static const unsigned char store[7] = {0x83, 0xC4, 0x04, 0x89, 0x44, 0x24, 0x30};  /* add esp,4; mov back */
+    unsigned char *stubs, *p;
+    unsigned int i;
+    int rel;
+    for (i = 0; i < 6; i++)
+        if (!Calls(sub[i].call, sub[i].target) || memcmp((const void *)(UINT_PTR)(sub[i].call + 5), args, sizeof args) ||
+            memcmp((const void *)(UINT_PTR)sub[i].reads, reads, sizeof reads))
+            return 0;
+    for (i = 0; i < 10; i++)
+        if (!Calls(add[i], ADD_PRIM))
+            return 0;
+    stubs = p = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!stubs)
+        return 0;
+    for (i = 0; i < 6; i++) {
+        unsigned char *stub = p;
+        memcpy(p, load, sizeof load); p += sizeof load;
+        *p++ = 0xE8;                                               /* call InsetParent */
+        rel = (int)((UINT_PTR)InsetParent - (UINT_PTR)(p + 4));
+        memcpy(p, &rel, 4); p += 4;
+        memcpy(p, store, sizeof store); p += sizeof store;
+        *p++ = 0xE9;                                               /* jmp to the subdivider */
+        rel = (int)(sub[i].target - (UINT_PTR)(p + 4));
+        memcpy(p, &rel, 4); p += 4;
+        if (!HookCall(sub[i].call, sub[i].target, stub))
+            return 0;                                              /* the hooked ones pass through: not ready */
+    }
+    FlushInstructionCache(GetCurrentProcess(), stubs, 4096);
+    for (i = 0; i < 10; i++)
+        if (!HookCall(add[i], ADD_PRIM, (const void *)AddCell))
+            return 0;
     return 1;
 }
 
@@ -1122,11 +1274,28 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             Log("Subpixel precision: off");
         else if (!Renderer3dfx())
             Log("Subpixel precision: needs the 3dfx renderer (config.dat), 3D left as it is");
-        else if ((subpixel = PatchSubpixel(wide == 1, wide == 1 ? g_k : 1.0f)) != 0)
-            Log("Subpixel precision: 3D screen coordinates x%d (H %d for x, %d for y), %u patches", SUBPIXEL, g_hx,
-                g_hy, g_npatch);
+        else if ((g_znear = GetPrivateProfileIntA("BuggyTweaks", "NearPlane", 80, g_ini)),
+                 (g_znear = g_znear < 40 ? 40 : g_znear > 160 ? 160 : g_znear),
+                 (subpixel = PatchSubpixel(wide == 1, wide == 1 ? g_k : 1.0f)) != 0)
+            Log("Subpixel precision: 3D screen coordinates x%d (H %d for x, %d for y), near points drawn from z %d, "
+                "%u patches", SUBPIXEL, g_hx, g_hy, g_znear, g_npatch);
         else
             Log("Subpixel precision: %s not as expected, nothing of it applied", g_bad);
+        g_shrink = GetPrivateProfileIntA("BuggyTweaks", "UVShrink", 8, g_ini);
+        if (g_shrink < 0 || g_shrink > 16) g_shrink = 8;
+        if (subpixel) {
+            int fov = GetPrivateProfileIntA("BuggyTweaks", "MaxFOV", 170, g_ini);
+            double t, open = wide == 1 ? g_k : 1.0;   /* tan of the half angle Hor+ shows: 1 at 4:3 (90 degrees) */
+            if (fov < 60) fov = 60;
+            if (fov > 170) fov = 170;
+            t = tan(fov * 3.14159265358979 / 360.0);
+            g_zoom = open > t ? open / t : 1.0;
+            if (g_zoom > 1.0)
+                Log("Field of view: %d degrees horizontally (Hor+ showed %.0f), 3D zoomed x%.3f", fov,
+                    atan(open) * 360.0 / 3.14159265358979, g_zoom);
+            else
+                Log("Field of view: %.0f degrees horizontally, under MaxFOV %d", atan(open) * 360.0 / 3.14159265358979, fov);
+        }
         if (!Wanted("PerspectiveCorrect"))
             Log("Perspective correction: off");
         else if (!subpixel || !limiter)
@@ -1135,6 +1304,13 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             Log("Perspective correction: depth recorded at %d projections", PROJ_SITES);
         else
             Log("Perspective correction: %s not as expected, textures left affine", g_bad);
+        if (!g_persp)
+            Log("Subdivided polygons: need the perspective correction, left as they are");
+        else if ((g_cells = PatchCells()) != 0)
+            Log("Subdivided polygons: parent inset %d texel, cells not inset (6 subdividers, 10 cell calls)",
+                g_shrink >= 8);
+        else
+            Log("Subdivided polygons: code not as expected, cells inset one by one as before");
         if (PatchWorker())
             Log("Start-up: worker thread suspended only after its start-up (no hang)");
         else
