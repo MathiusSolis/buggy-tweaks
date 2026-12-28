@@ -62,7 +62,10 @@
  * rest): from the first scene builder (the sky, 0x40A6C0) to the call after the last one (0x40A8B1), then the game's
  * values are put back. Its smoothing, physics and logic never see the drawn pose. The second and third matrices are
  * the transpose of the first and that with the y row scaled: they are made from the drawn first one, as the game makes
- * them (averaged on their own, the scaled row's rounding kept one entry alternating).
+ * them (averaged on their own, the scaled row's rounding kept one entry alternating). The trembling is not always
+ * two frames long: standing near a wall with the car creeping, the drawn picture still moved by a fraction of a pixel
+ * every two frames (a cycle of four, which the mean of two lets through; the floor's thin lines shimmered). While
+ * the last four poses are close together, their mean is taken instead, which cancels cycles of two and of four.
  *
  * Fine camera. The game moves the world to the camera in whole world units only (the camera's position and the
  * objects' are 4096 = one unit, and the fraction is dropped before the rotation; the rotated offset is truncated
@@ -115,7 +118,8 @@
  * Steady cars. The cars never settle either: with a steady camera their bodies, wheels and shadows shimmer (the
  * physics round to integers every frame; the wheels are placed from the body's position in whole world units). Each
  * car is drawn (FUN_0043F21B) from the mean of its last two poses, with the same kind of dead zone, and gets the
- * game's values back as soon as it is drawn. Each matrix moves as a whole on its rope, so a wheel turns without
+ * game's values back as soon as it is drawn. A car that is nearly still is drawn from the mean of its last four
+ * poses, as the camera is (its antenna stays at two). Each matrix moves as a whole on its rope, so a wheel turns without
  * shearing. (In the hub world's second area a car that looks parked creeps on and its wheels turn slowly, as on
  * PlayStation: that is kept.)
  *
@@ -147,7 +151,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define VERSION "0.10.10"
+#define VERSION "0.10.11"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -2022,6 +2026,43 @@ void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
 #define HOLD_MOVE     (1024 * 2)        /* and positions by at most 1/4 world unit: the camera's slow sway at rest
                                          * stays inside it, so the picture stands still, and when the camera moves the
                                          * drawn one follows at that distance without any step */
+#define STILL_POSES   4             /* close together over this many frames: their mean, else that of the last two */
+#define STILL_MOVE    4096          /* positions within one world unit */
+#define STILL_TURN    16            /* and matrix entries within this (about a quarter of a degree) */
+
+/* 1 if the value of this frame and those of the frames before lie within "range". */
+static int Still(int now, const int *before, int range)
+{
+    int lo = now, hi = now, i;
+    for (i = 0; i < STILL_POSES - 1; i++) {
+        if (before[i] < lo) lo = before[i];
+        if (before[i] > hi) hi = before[i];
+    }
+    return (long long)hi - lo <= range;
+}
+
+/* Twice the value to draw: of the mean of this frame and the last, or of the last four (still). */
+static int MeanSum(int now, const int *before, int still)
+{
+    if (still)
+        return (int)(((long long)now + before[0] + before[1] + before[2]) >> 2) * 2;
+    return (int)(((long long)now + before[0]) >> 1) * 2;          /* stays in range: halves first */
+}
+
+/* The same for matrix entries, in half units. */
+static int MeanHalf(int now, const int *before, int still)
+{
+    return still ? (now + before[0] + before[1] + before[2]) >> 1 : now + before[0];
+}
+
+/* "before" holds the last frames' values, newest first. */
+static void Remember(int *before, int now)
+{
+    before[2] = before[1];
+    before[1] = before[0];
+    before[0] = now;
+}
+
 /* A rope: the held value moves only as far as needed to stay within "len" of the target (no jump on release). */
 static long long Rope(long long held, long long target, long long len)
 {
@@ -2030,7 +2071,11 @@ static long long Rope(long long held, long long target, long long len)
 
 #define CAM_BOX       0x88u             /* 6 int32 following the position (+0x88..+0x9C), they alternate with it */
 typedef struct { int view, pos[3], box[6]; short m[27]; } Pose;
-typedef struct { Pose game, drawn; int have, held, sum_pos[9], sum_m[27]; } SteadyCam;
+typedef struct {
+    Pose game, drawn;
+    int have, held, sum_pos[9], sum_m[27];
+    int was_pos[9][STILL_POSES - 1], was_m[27][STILL_POSES - 1];    /* the game's last poses, newest first */
+} SteadyCam;
 static SteadyCam g_cam[2];
 
 static short *CamMatrix(unsigned char *cam, int i)   /* entry i of the three matrices */
@@ -2083,7 +2128,7 @@ static void CamHold(SteadyCam *s, unsigned char *cam)
     Pose drew = s->drawn;                /* TEMP, for CamLog */
     const Pose *last = &s->game;
     short made[27];
-    int i, cut;
+    int i, k, cut, still;
     now.view = *(int *)(cam + CAM_VIEW);
     memcpy(now.pos, cam + CAM_POS, sizeof now.pos);
     memcpy(now.box, cam + CAM_BOX, sizeof now.box);
@@ -2094,23 +2139,38 @@ static void CamHold(SteadyCam *s, unsigned char *cam)
         cut = llabs((long long)now.pos[i] - last->pos[i]) > CUT_MOVE;
     for (i = 0; !cut && i < 27; i++)
         cut = abs(now.m[i] - last->m[i]) > CUT_TURN;
-    if (cut)
-        last = &now;
-    /* The mean of the last two poses cancels the frame-to-frame alternation; kept as sums (half units), the drawn
+    /* The mean of the last poses cancels the frame-to-frame alternation; kept as sums (half units), the drawn
      * pose then moves only once the mean is a little away, so the slow sway at rest does not step it either. */
+    still = 1;
     for (i = 0; i < 9; i++) {
-        int a = i < 3 ? now.pos[i] : now.box[i - 3], b = i < 3 ? last->pos[i] : last->box[i - 3];
-        int sum = (int)(((long long)a + b) >> 1) * 2;            /* stays in range: halves first */
+        int a = i < 3 ? now.pos[i] : now.box[i - 3];
+        if (cut)
+            for (k = 0; k < STILL_POSES - 1; k++)
+                s->was_pos[i][k] = a;
+        still &= Still(a, s->was_pos[i], STILL_MOVE);
+    }
+    for (i = 0; i < 27; i++) {
+        if (cut)
+            for (k = 0; k < STILL_POSES - 1; k++)
+                s->was_m[i][k] = now.m[i];
+        if (i < 9)                               /* the other two matrices are made from the first */
+            still &= Still(now.m[i], s->was_m[i], STILL_TURN);
+    }
+    for (i = 0; i < 9; i++) {
+        int a = i < 3 ? now.pos[i] : now.box[i - 3];
+        int sum = MeanSum(a, s->was_pos[i], still);
         s->sum_pos[i] = cut ? sum : (int)Rope(s->sum_pos[i], sum, HOLD_MOVE);
+        Remember(s->was_pos[i], a);
         if (i < 3)
             *(int *)(cam + CAM_POS + i * 4) = s->drawn.pos[i] = s->sum_pos[i] / 2;
         else
             *(int *)(cam + CAM_BOX + (i - 3) * 4) = s->drawn.box[i - 3] = s->sum_pos[i] / 2;
     }
     for (i = 0; i < 27; i++) {
-        int sum = now.m[i] + last->m[i];
+        int sum = MeanHalf(now.m[i], s->was_m[i], still);
         s->sum_m[i] = cut ? sum : (int)Rope(s->sum_m[i], sum, HOLD_TURN);
         s->drawn.m[i] = (short)(s->sum_m[i] >> 1);
+        Remember(s->was_m[i], now.m[i]);
     }
     memcpy(made, now.m, sizeof made);
     CamDerive(made);
@@ -2189,6 +2249,8 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadyDrawn(void)
 #define PARTS_MAX     4                 /* parts beyond these are drawn as the game has them */
 #define CAR_INTS      (3 + CAR_WHEELS * 4 + PARTS_MAX * 2)
 #define CAR_SHORTS    (9 * (1 + CAR_WHEELS))     /* the body's matrix, then the wheels' */
+#define CAR_PLACES    (3 + CAR_WHEELS * 4)       /* of the ints, positions and heights: the antenna's angles follow */
+#define WHEEL_STILL   64                        /* a wheel's matrix within this is turning slowly */
 #define CAR_HOLD_TURN (4 * 2)           /* in sums of two (half units), as HOLD_TURN and HOLD_MOVE */
 #define CAR_HOLD_MOVE (512 * 2)         /* 1/8 world unit: the physics' rounding at rest */
 #define CAR_SLOTS     32                /* 16 cars in the game's array, and the menu's */
@@ -2199,6 +2261,7 @@ typedef struct {
     int game[CAR_INTS], drawn[CAR_INTS], sum[CAR_INTS];
     short mgame[CAR_SHORTS], mdrawn[CAR_SHORTS];
     int msum[CAR_SHORTS];
+    int was[CAR_INTS][STILL_POSES - 1], mwas[CAR_SHORTS][STILL_POSES - 1];  /* the last poses, newest first */
 } SteadyCarPose;
 static SteadyCarPose g_car[CAR_SLOTS];
 
@@ -2241,17 +2304,31 @@ static SteadyCarPose *CarSlot(unsigned char *car)
 /* Move the history on by the pose read from the game: the drawn pose follows the mean of this one and the last. */
 static void CarAdvance(SteadyCarPose *s, const int *now, int n, const short *m)
 {
-    int i, j, cut = !s->have || n != s->nint;
+    int i, j, k, still = 1, cut = !s->have || n != s->nint;
     /* a car that jumped (restart, put back on the track) is not averaged with where it was */
     for (i = 0; !cut && i < 3; i++)
         cut = llabs((long long)now[i] - s->game[i]) > CUT_MOVE;
     for (i = 0; !cut && i < 9; i++)
         cut = abs(m[i] - s->mgame[i]) > CUT_TURN;
     for (i = 0; i < n; i++) {
-        int sum = (int)(((long long)now[i] + (cut ? now[i] : s->game[i])) >> 1) * 2;
+        if (cut)
+            for (k = 0; k < STILL_POSES - 1; k++)
+                s->was[i][k] = now[i];
+        if (i < CAR_PLACES)
+            still &= Still(now[i], s->was[i], STILL_MOVE);
+    }
+    for (i = 0; i < CAR_SHORTS; i++) {
+        if (cut)
+            for (k = 0; k < STILL_POSES - 1; k++)
+                s->mwas[i][k] = m[i];
+        still &= Still(m[i], s->mwas[i], i < 9 ? STILL_TURN : WHEEL_STILL);
+    }
+    for (i = 0; i < n; i++) {
+        int sum = MeanSum(now[i], s->was[i], still && i < CAR_PLACES);
         s->sum[i] = cut ? sum : (int)Rope(s->sum[i], sum, CAR_HOLD_MOVE);
         s->drawn[i] = s->sum[i] / 2;
         s->game[i] = now[i];
+        Remember(s->was[i], now[i]);
     }
     for (j = 0; j < CAR_SHORTS; j += 9) {
         int spun = cut;                  /* a wheel turning fast: the mean of two such matrices would shrink it */
@@ -2260,7 +2337,7 @@ static void CarAdvance(SteadyCarPose *s, const int *now, int n, const short *m)
         {   /* the whole matrix on one rope: entries moved on their own would shear it (a wheel seemed to bend) */
             int sum[9], dist = 0, len = CAR_HOLD_TURN;
             for (i = 0; i < 9; i++) {
-                sum[i] = m[j + i] + (spun ? m[j + i] : s->mgame[j + i]);
+                sum[i] = spun ? 2 * m[j + i] : MeanHalf(m[j + i], s->mwas[j + i], still);
                 if (abs(sum[i] - s->msum[j + i]) > dist) dist = abs(sum[i] - s->msum[j + i]);
             }
             for (i = 0; i < 9; i++) {
@@ -2270,6 +2347,7 @@ static void CarAdvance(SteadyCarPose *s, const int *now, int n, const short *m)
                     s->msum[j + i] += (int)((long long)(sum[i] - s->msum[j + i]) * (dist - len) / dist);
                 s->mdrawn[j + i] = (short)(s->msum[j + i] >> 1);
                 s->mgame[j + i] = m[j + i];
+                Remember(s->mwas[j + i], m[j + i]);
             }
         }
     }
