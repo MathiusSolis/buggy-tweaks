@@ -4,13 +4,18 @@
  * steps have passed (2 per frame in a race, so about 35 fps), runs that many steps and drops the time left over.
  * The race then ran at about 57 steps per second, changing with the frame rate and the monitor. The mod replaces
  * the waiting part: steps of exactly 1/LogicRate s measured with QueryPerformanceCounter, keeping the time left
- * over, one frame per step. */
+ * over, one frame per step.
+ *
+ * 3dfx renderer on a 32-bit desktop. The Glide renderer opens the game windowed (a Voodoo card drew over it), so its
+ * DirectDraw setup uses the desktop's depth, and the game refused anything but a 16-bit desktop, which modern
+ * systems no longer offer: it showed "Please Select a 16Bit Windows Depth" and its windowed setup failed half way.
+ * Two jumps accept the 32-bit desktop (the Glide output, through dgVoodoo2 here, does not depend on it). */
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
 
-#define VERSION "0.1.0"
+#define VERSION "0.2.0"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -73,6 +78,17 @@ unsigned int __cdecl __attribute__((force_align_arg_pointer)) Timing(void)
     return steps;
 }
 
+static int PatchByte(unsigned int at, unsigned char expect, unsigned char value)
+{
+    DWORD old;
+    if (*(volatile unsigned char *)at != expect || !VirtualProtect((void *)at, 1, PAGE_EXECUTE_READWRITE, &old))
+        return 0;
+    *(volatile unsigned char *)at = value;
+    VirtualProtect((void *)at, 1, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), (void *)at, 1);
+    return 1;
+}
+
 static int PatchLimiter(void)
 {
     static const unsigned char orig[6] = {0x8B, 0x3D, 0x08, 0x64, 0xAE, 0x00};
@@ -107,6 +123,10 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             Log("Game speed: %d logic steps per second, one frame per step", g_rate);
         else
             Log("Frame limiter not as expected (another version of bug.exe?): game speed left as it is");
+        if (PatchByte(0x487CF6, 0x74, 0xEB) + PatchByte(0x40195F, 0x74, 0xEB) == 2)   /* je -> jmp, twice */
+            Log("3dfx renderer: 32-bit desktop accepted");
+        else
+            Log("3dfx desktop check not as expected: left as it is");
     }
     return TRUE;
 }
