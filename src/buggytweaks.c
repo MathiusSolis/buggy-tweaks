@@ -157,7 +157,13 @@
  * Depth draws. The second, depth-only draw of an opaque polygon (see Depth buffer) makes dgVoodoo end its batch and
  * change state twice for each polygon. Its only effect is on the depth test of polygons drawn later, so it is left
  * out where no later one could fail against it: none that overlaps it on screen is farther by more than the tolerance
- * anywhere (decided from the whole batch before its first draw). The picture is the same (INI DepthSkip).
+ * anywhere (decided from the whole batch before its first draw). The others are not drawn right away either: they
+ * wait until the first polygon that could fail against one of them, and go together with one change of state (depth
+ * writes keep the nearest value, so their order does not matter). The picture is the same (INI DepthSkip).
+ *
+ * Renderer state. The renderer sets colour, alpha and blend modes and the texture again for every polygon of the
+ * batch, and each of those calls costs in dgVoodoo; a call that would set what is set already is left out (with the
+ * depth buffer's hooks).
  *
  * Interpolation (INI FrameRate). The logic stays at LogicRate steps per second with one frame of the game's own per step;
  * between two of those, FrameRate / LogicRate - 1 more frames are rendered for real, with the camera and the cars
@@ -168,9 +174,16 @@
  * particle, sprite animation and random number is the same), the three 3D builders run again (sky, world, effects)
  * with the poses in between into the other buffer's ordering table and primitives, the list is walked as the game
  * does, the game's data is put back, and the step's own 2D list (HUD, pop-ups) is walked as it is. Sounds are not
- * started again. Races only: menus, pause, split screen, network games and camera cuts stay at the step rate, and so
- * does any step whose extra frames would not fit in its time. */
+ * started again. Races only: menus, pause, split screen, network games and camera cuts stay at the step rate.
+ *
+ * Pacing. Times from the moment a step falls due (16.7 ms apart at 60): the last step's frame is shown at 0; the
+ * intermediate frame is rendered and shown at the middle, 8.3; then the game draws the step's frame, runs the next
+ * step's logic and builds its scene, and waits until 16.7. An intermediate frame is left out only when what is late
+ * already, plus its usual cost, plus the game's own usual work, would make the next step more than an eighth of a step
+ * late (the 75th percentile of the last 32, so one hitch does not count). It is shown late rather than dropped, and
+ * earlier than the middle when the game's work needs the time after it. */
 #include <windows.h>
+#include <tlhelp32.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -178,7 +191,7 @@
 #include <x86intrin.h>
 #include <emmintrin.h>
 
-#define VERSION "0.11.0"
+#define VERSION "0.11.4"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -236,33 +249,581 @@ static void TLog(const char *fmt, ...)
 /* TEMP profiler (INI Profile = 1): the time the mod's work takes in each frame, in processor time stamps (read in a
  * few nanoseconds, integer only), turned into ms with QueryPerformanceCounter over the same frame. A line for each
  * frame longer than PROF_SLOW_MS, and one summary a second. Sections are inclusive: "walk" holds preclip, which holds
- * near, screen and own. */
+ * near, screen and own. The i* sections are the intermediate frame's parts (iproj and ipreclip: its share of proj and
+ * preclip, inside isky/iworld/ifx and idraw). Profile = 2 also times every projection (proj, sub, record, iproj),
+ * which by itself costs a millisecond or more per frame; with 1 those read 0. The g* sections are the game's part of a
+ * step: ghead from the limiter's return to the scene building (its flip, the step's frame drawn, the logic), gbuild
+ * the building, gtail from there to the limiter. */
 #define PROF_SLOW_MS  17.5
 enum { P_DRAW3D, P_WALK, P_PRECLIP, P_NEAR, P_SCREEN, P_OWN, P_FINISH, P_PROJ, P_RECORD, P_SUB, P_FINE, P_CAM, P_CARS,
-       P_BATCH, P_ZPLAN, P_ZPASS, P_ZCLEAR, P_INTER, P_STATE, P_WAIT, P_N };
-enum { C_POLYS, C_PROJ, C_NEAR, C_SCREEN, C_CELLS, C_ZDRAW, C_ZWRITE, C_ZSKIP, C_INTER, C_N };
-static const char *const g_pname[P_N] = {"draw3d", "walk", "preclip", "near", "screen", "own", "finish", "proj",
+       P_BATCH, P_ZPLAN, P_ZPASS, P_ZCLEAR, P_INTER, P_STATE, P_WAIT, P_SAVE, P_IFLIP, P_IRENDER, P_ISWAPIN, P_ISKY,
+       P_IWORLD, P_IFX, P_IDRAW, P_I2D, P_IPRES, P_ISWAPOUT, P_IPROJ, P_IPRECLIP, P_GHEAD, P_GBUILD, P_GTAIL, P_N };
+/* milliseconds taken from the performance counter (pacing, see FrameWait), printed after the sections */
+enum { V_LAG, V_SLOT, V_IEST, V_MEST, V_GAP, V_N };
+enum { C_POLYS, C_PROJ, C_NEAR, C_SCREEN, C_CELLS, C_ZDRAW, C_ZWRITE, C_ZSKIP, C_ZFLUSH, C_INTER, C_SKIP, C_LATE,
+       C_LONG, C_N };
+static const char *const g_pname[P_N + V_N] = {"draw3d", "walk", "preclip", "near", "screen", "own", "finish", "proj",
                                          "record", "sub", "fine", "cam", "cars", "batch", "zplan", "zpass", "zclear",
-                                         "inter", "state", "wait"};
+                                         "inter", "state", "wait", "save", "iflip", "irender", "iswapin",
+                                         "isky", "iworld", "ifx", "idraw", "i2d", "ipresent", "iswapout", "iproj",
+                                         "ipreclip", "ghead",
+                                         "gbuild", "gtail", "lag", "slot", "iest", "mest", "gap"};
 static const char *const g_cname[C_N] = {"polys", "proj", "near", "screen", "cells", "ztest", "zwrite", "zskip",
-                                         "extra"};
+                                         "zflush", "extra", "skip", "late", "long"};
 static int g_profile;
 static unsigned long long g_pt[P_N];
 static unsigned int g_pc[C_N];
+static double g_pv[V_N];
+static unsigned long long g_mark;   /* where the game's current section (g*) began */
 
 static inline unsigned long long PStart(void) { return g_profile ? __rdtsc() : 0; }
 static inline void PEnd(int id, unsigned long long since) { if (g_profile) g_pt[id] += __rdtsc() - since; }
 static inline void PCount(int id) { if (g_profile) g_pc[id]++; }
+/* per projection: Profile = 2 only */
+static inline unsigned long long PStartFine(void) { return g_profile > 1 ? __rdtsc() : 0; }
+static inline void PEndFine(int id, unsigned long long since) { if (g_profile > 1) g_pt[id] += __rdtsc() - since; }
+/* one section ends and the next begins */
+static inline void PLap(int id, unsigned long long *since)
+{
+    if (g_profile) {
+        unsigned long long now = __rdtsc();
+        g_pt[id] += now - *since;
+        *since = now;
+    }
+}
+
+/* TEMP spike sampler (INI Profile = 3, on top of Profile = 1): a watchdog thread stops the game's main thread about
+ * every millisecond, takes EIP and a copy of its stack, lets it go and only then picks the return addresses out of the
+ * copy (nothing that could need a lock the stopped thread holds is done while it is stopped). The samples of each step
+ * are summed up when the step ends: a block of lines for every slow step (busy over SPIKE_BUSY_MS or no intermediate
+ * frame), and every ten seconds and at exit where slow steps spend more time than normal ones. */
+#define SPIKE_BUSY_MS   14.0
+#define SPIKE_BLOCKS    600          /* slow steps written out one by one; the run totals go on after that */
+#define SPIKE_RING      4096u
+#define SPIKE_FRAMES    8
+#define SPIKE_STACK     4096         /* dwords of stack searched */
+#define SPIKE_STEP_MAX  256          /* samples of one step listed (a longer one is a stall) */
+#define SPIKE_MODULES   256
+#define SPIKE_TABLE     4096u        /* a power of two */
+#define SPIKE_STACKS    2048u        /* a power of two */
+#define SPIKE_INTER     0x80         /* phase flag: inside RenderBetween */
+
+enum { PH_OTHER, PH_LIMIT, PH_DECIDE, PH_WAIT, PH_FLIP, PH_WALK, PH_PRECLIP, PH_BATCH, PH_ZPLAN, PH_ZPASS, PH_2D,
+       PH_LOGIC, PH_SAVE, PH_SCENE, PH_TAIL, PH_SWAP, PH_PRESENT, PH_N };
+static const char *const g_phname[PH_N] = {"other", "limiter", "decide", "wait", "flip", "draw-walk", "preclip",
+                                          "batch", "zplan", "zpass", "2d", "logic+rest", "state-save", "scene",
+                                          "tail", "state-swap", "present"};
+static volatile int g_phase;         /* what the main thread is doing (PH_*) */
+static volatile int g_in_between;    /* and whether it is for an intermediate frame */
+static inline int Phase(int p) { int old = g_phase; g_phase = p; return old; }
+
+typedef struct { unsigned int eip, ret[SPIKE_FRAMES]; unsigned char phase, n; } Sample;
+typedef struct {
+    unsigned int base, end, from[4], to[4];      /* the module and its executable sections */
+    int ncode, own;
+    volatile int live;
+    char name[40];
+} Module;
+typedef struct { unsigned int key, n[2]; } Count;             /* n: normal steps, slow steps */
+typedef struct { unsigned int key, n[2]; Sample s; } Stack;
+
+static int g_sampling;
+static HANDLE g_main_thread, g_sampler;
+static volatile int g_sampler_stop;
+static unsigned int g_stack_base, g_stack_low, g_self_base;
+static Sample g_ring[SPIKE_RING];
+static volatile unsigned int g_ring_head, g_ring_tail, g_ring_dropped;
+static Module g_mod[SPIKE_MODULES];
+static volatile int g_nmod;
+static int g_step_race, g_step_skipped;          /* of the step being run, set by FrameWait */
+static Count g_leaf[SPIKE_TABLE], g_game[SPIKE_TABLE], g_incl[SPIKE_TABLE];
+static Stack g_stacks[SPIKE_STACKS];
+static unsigned int g_run_steps[2], g_run_samples[2], g_run_phase[2][2 * SPIKE_INTER];
+static double g_run_ms[2], g_run_busy[2];
+
+static void ModuleAdd(const MODULEENTRY32 *e)
+{
+    unsigned int base = (unsigned int)(UINT_PTR)e->modBaseAddr;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)e->modBaseAddr;
+    const IMAGE_NT_HEADERS *nt;
+    const IMAGE_SECTION_HEADER *sec;
+    Module *m;
+    int i;
+    for (i = 0; i < g_nmod; i++)
+        if (g_mod[i].base == base && !lstrcmpiA(g_mod[i].name, e->szModule)) {
+            g_mod[i].live = 2;           /* still there */
+            return;
+        }
+    if (g_nmod >= SPIKE_MODULES || dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return;
+    nt = (const IMAGE_NT_HEADERS *)(e->modBaseAddr + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+        return;
+    m = &g_mod[g_nmod];
+    m->base = base;
+    m->end = base + e->modBaseSize;
+    m->ncode = 0;
+    sec = IMAGE_FIRST_SECTION(nt);
+    for (i = 0; i < nt->FileHeader.NumberOfSections && m->ncode < 4; i++)
+        if (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) {
+            unsigned int size = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
+            m->from[m->ncode] = base + sec[i].VirtualAddress;
+            m->to[m->ncode] = base + sec[i].VirtualAddress + size;
+            m->ncode++;
+        }
+    snprintf(m->name, sizeof m->name, "%.39s", e->szModule);
+    m->own = base == g_self_base || !lstrcmpiA(m->name, "bug.exe") || !lstrcmpiA(m->name, "r_3dfx2.dll") ||
+             !lstrcmpiA(m->name, "glide2x.dll");
+    m->live = 2;
+    __asm__ __volatile__("" ::: "memory");
+    g_nmod++;
+}
+
+static void ModulesRead(void)
+{
+    MODULEENTRY32 e;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0);
+    int i, ok;
+    if (snap == INVALID_HANDLE_VALUE)
+        return;
+    for (i = 0; i < g_nmod; i++)
+        if (g_mod[i].live) g_mod[i].live = 1;
+    e.dwSize = sizeof e;
+    for (ok = Module32First(snap, &e); ok; ok = Module32Next(snap, &e))
+        ModuleAdd(&e);
+    for (i = 0; i < g_nmod; i++)
+        if (g_mod[i].live == 1) g_mod[i].live = 0;
+    CloseHandle(snap);
+}
+
+static const Module *ModuleOf(unsigned int a)
+{
+    int i, n = g_nmod;
+    for (i = 0; i < n; i++)
+        if (g_mod[i].live && a >= g_mod[i].base && a < g_mod[i].end)
+            return &g_mod[i];
+    return NULL;
+}
+
+/* The module a stack word returns into, if it is a return address: in its code, just after a call instruction. */
+static const Module *Return(unsigned int a)
+{
+    const Module *m;
+    const unsigned char *p = (const unsigned char *)(UINT_PTR)a;
+    int i;
+    if (a < 0x10000u || !(m = ModuleOf(a)))
+        return NULL;
+    for (i = 0; i < m->ncode; i++)
+        if (a >= m->from[i] + 7 && a <= m->to[i])
+            break;
+    if (i == m->ncode)
+        return NULL;
+    if (p[-5] == 0xE8 ||                                                             /* call rel32 */
+        (p[-6] == 0xFF && (p[-5] == 0x15 || ((p[-5] & 0xF8) == 0x90 && p[-5] != 0x94))) ||   /* [mem], [reg+d32] */
+        (p[-2] == 0xFF && ((p[-1] & 0xF8) == 0xD0 || ((p[-1] & 0xF8) == 0x10 && p[-1] != 0x14 && p[-1] != 0x15))) ||
+        (p[-3] == 0xFF && (((p[-2] & 0xF8) == 0x50 && p[-2] != 0x54) || p[-2] == 0x14)) ||
+        (p[-4] == 0xFF && p[-3] == 0x54) || (p[-7] == 0xFF && (p[-6] == 0x94 || p[-6] == 0x14)))
+        return m;
+    return NULL;
+}
+
+static DWORD WINAPI SpikeWatch(LPVOID unused)
+{
+    static unsigned int stack[SPIKE_STACK];
+    DWORD read = 0;
+    (void)unused;
+    while (!g_sampler_stop) {
+        CONTEXT c;
+        Sample *s;
+        const Module *m, *last = NULL;
+        unsigned int eip = 0, words = 0, i, run = 0;
+        int phase = 0, got = 0;
+        Sleep(1);
+        if (!read || GetTickCount() - read >= 5000) {
+            ModulesRead();
+            read = GetTickCount();
+        }
+        if (g_ring_head - g_ring_tail >= SPIKE_RING) {
+            g_ring_dropped++;
+            continue;
+        }
+        c.ContextFlags = CONTEXT_CONTROL;
+        if (SuspendThread(g_main_thread) == (DWORD)-1)
+            continue;
+        /* the main thread is stopped: no allocations, no Log, no loader calls until it runs again */
+        if (GetThreadContext(g_main_thread, &c)) {
+            got = 1;
+            eip = c.Eip;
+            phase = g_phase | (g_in_between ? SPIKE_INTER : 0);
+            if (c.Esp >= g_stack_low && c.Esp < g_stack_base) {
+                words = (g_stack_base - c.Esp) / 4;
+                if (words > SPIKE_STACK) words = SPIKE_STACK;
+                memcpy(stack, (const void *)(UINT_PTR)c.Esp, words * 4);
+            }
+        }
+        ResumeThread(g_main_thread);
+        if (!got)
+            continue;
+        s = &g_ring[g_ring_head % SPIKE_RING];
+        s->eip = eip;
+        s->phase = (unsigned char)phase;
+        s->n = 0;
+        for (i = 0; i < words && s->n < SPIKE_FRAMES; i++) {
+            if (!(m = Return(stack[i])))
+                continue;
+            run = m == last ? run + 1 : 0;
+            last = m;
+            if (!m->own && run >= 2)     /* two frames of a system module are enough: keep room for the game's */
+                continue;
+            s->ret[s->n++] = stack[i];
+        }
+        __asm__ __volatile__("" ::: "memory");
+        g_ring_head++;
+    }
+    return 0;
+}
+
+/* Called by the main thread (the first FrameWait). */
+static void SpikeStart(void)
+{
+    static int done;
+    if (done)
+        return;
+    done = 1;
+    g_stack_base = __readfsdword(0x04);
+    g_stack_low = __readfsdword(0xE0C);              /* the bottom of the stack's reservation */
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main_thread, 0, FALSE,
+                         DUPLICATE_SAME_ACCESS) ||
+        !(g_sampler = CreateThread(NULL, 0, SpikeWatch, NULL, 0, NULL))) {
+        Log("TEMP sampler: could not start (error %lu)", GetLastError());
+        return;
+    }
+    SetThreadPriority(g_sampler, THREAD_PRIORITY_HIGHEST);
+    Log("TEMP sampler: sampling thread %lu", GetCurrentThreadId());
+}
+
+/* "module+offset" (bug.exe: its address), with the nearest export before it for system modules. */
+static const char *Where(unsigned int a, char *out, int size)
+{
+    const Module *m = ModuleOf(a);
+    const unsigned char *b;
+    const IMAGE_NT_HEADERS *nt;
+    const IMAGE_EXPORT_DIRECTORY *x;
+    unsigned int rva, best = 0, i;
+    const char *name = NULL;
+    IMAGE_DATA_DIRECTORY dir;
+    if (!m) {
+        snprintf(out, size, "?:%08x", a);
+        return out;
+    }
+    if (!lstrcmpiA(m->name, "bug.exe")) {
+        snprintf(out, size, "bug.exe:%08x", a);
+        return out;
+    }
+    rva = a - m->base;
+    if (!m->own) {
+        b = (const unsigned char *)(UINT_PTR)m->base;
+        nt = (const IMAGE_NT_HEADERS *)(b + ((const IMAGE_DOS_HEADER *)b)->e_lfanew);
+        dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+        if (dir.VirtualAddress && dir.Size) {
+            x = (const IMAGE_EXPORT_DIRECTORY *)(b + dir.VirtualAddress);
+            for (i = 0; i < x->NumberOfNames; i++) {
+                unsigned int ord = ((const unsigned short *)(b + x->AddressOfNameOrdinals))[i];
+                unsigned int at = ((const unsigned int *)(b + x->AddressOfFunctions))[ord];
+                if (at <= rva && at > best) {
+                    best = at;
+                    name = (const char *)(b + ((const unsigned int *)(b + x->AddressOfNames))[i]);
+                }
+            }
+        }
+    }
+    if (name && rva - best < 0x1000)
+        snprintf(out, size, "%s+%x(%.40s+%x)", m->name, rva, name, rva - best);
+    else
+        snprintf(out, size, "%s+%x", m->name, rva);
+    return out;
+}
+
+/* The innermost address of the game, its renderer, Glide or the mod: what led to where the thread is. */
+static unsigned int GameFrame(const Sample *s)
+{
+    const Module *m = ModuleOf(s->eip);
+    int i;
+    if (m && m->own)
+        return s->eip;
+    for (i = 0; i < s->n; i++)
+        if ((m = ModuleOf(s->ret[i])) && m->own)
+            return s->ret[i];
+    return 0;
+}
+
+static void CountAdd(Count *t, unsigned int key, int slow)
+{
+    unsigned int h = (key * 2654435761u) >> 20, i;
+    if (!key)
+        return;
+    for (i = 0; i < 64; i++, h = (h + 1) & (SPIKE_TABLE - 1))
+        if (!t[h].key || t[h].key == key) {
+            t[h].key = key;
+            t[h].n[slow]++;
+            return;
+        }
+}
+
+static void StackAdd(const Sample *s, int slow)
+{
+    unsigned int key = 2166136261u, h, i;
+    key = (key ^ s->phase) * 16777619u;
+    key = (key ^ (s->eip >> 6)) * 16777619u;
+    for (i = 0; i < s->n && i < 5; i++)
+        key = (key ^ s->ret[i]) * 16777619u;
+    if (!key) key = 1;
+    h = key & (SPIKE_STACKS - 1);
+    for (i = 0; i < 64; i++, h = (h + 1) & (SPIKE_STACKS - 1))
+        if (!g_stacks[h].key || g_stacks[h].key == key) {
+            if (!g_stacks[h].key) {
+                g_stacks[h].key = key;
+                g_stacks[h].s = *s;
+            }
+            g_stacks[h].n[slow]++;
+            return;
+        }
+}
+
+static void StackText(const Sample *s, char *out, int size)
+{
+    char w[112];
+    int at, i;
+    at = snprintf(out, size, "[%s%s] %s", s->phase & SPIKE_INTER ? "i:" : "",
+                  g_phname[s->phase & (SPIKE_INTER - 1)], Where(s->eip, w, sizeof w));
+    for (i = 0; i < s->n && at < size; i++)
+        at += snprintf(out + at, size - at, " < %s", Where(s->ret[i], w, sizeof w));
+}
+
+/* "what": the most frequent values of v (of n), as "12x where ; ..." */
+static void TopText(unsigned int number, const char *what, const unsigned int *v, int n)
+{
+    char line[900], w[112];
+    unsigned char used[SPIKE_STEP_MAX] = {0};
+    int at = 0, k, i, j;
+    line[0] = 0;
+    for (k = 0; k < 6; k++) {
+        int best = -1, most = 0;
+        for (i = 0; i < n; i++) {
+            int c = 0;
+            if (used[i] || !v[i]) continue;
+            for (j = i; j < n; j++)
+                c += v[j] == v[i];
+            if (c > most) { most = c; best = i; }
+        }
+        if (best < 0 || at >= (int)sizeof line)
+            break;
+        at += snprintf(line + at, sizeof line - at, " %dx %s;", most, Where(v[best], w, sizeof w));
+        for (j = 0; j < n; j++)
+            if (v[j] == v[best]) used[j] = 1;
+    }
+    TLog("TEMP spike %u %s:%s", number, what, line);
+}
+
+static void SpikeBlock(unsigned int number, unsigned int from, int n, double frame, double busy, int skipped)
+{
+    unsigned int leaf[SPIKE_STEP_MAX], game[SPIKE_STEP_MAX];
+    unsigned char used[SPIKE_STEP_MAX] = {0};
+    char line[1200];
+    int i, j, k, at = 0, run = 0;
+    if (n > SPIKE_STEP_MAX) n = SPIKE_STEP_MAX;
+    TLog("TEMP spike %u t %lu busy %.2f frame %.2f intermediate %s samples %d", number, (unsigned long)GetTickCount(),
+         busy, frame, skipped ? "SKIPPED" : "shown", n);
+    line[0] = 0;
+    for (i = 0; i < n && at < (int)sizeof line; i++) {
+        int p = g_ring[(from + i) % SPIKE_RING].phase;
+        run++;
+        if (i + 1 < n && g_ring[(from + i + 1) % SPIKE_RING].phase == p)
+            continue;
+        at += snprintf(line + at, sizeof line - at, " %s%s*%d", p & SPIKE_INTER ? "i:" : "",
+                       g_phname[p & (SPIKE_INTER - 1)], run);
+        run = 0;
+    }
+    TLog("TEMP spike %u timeline:%s", number, line);
+    for (i = 0; i < n; i++) {
+        const Sample *s = &g_ring[(from + i) % SPIKE_RING];
+        int idle = (s->phase & (SPIKE_INTER - 1)) == PH_WAIT;
+        leaf[i] = idle ? 0 : s->eip;
+        game[i] = idle ? 0 : GameFrame(s);
+        used[i] = (unsigned char)idle;
+    }
+    TopText(number, "at", leaf, n);
+    TopText(number, "game/mod", game, n);
+    for (k = 0; k < 3; k++) {
+        int best = -1, most = 0;
+        const Sample *a, *b;
+        for (i = 0; i < n; i++) {
+            int c = 0;
+            if (used[i]) continue;
+            a = &g_ring[(from + i) % SPIKE_RING];
+            for (j = i; j < n; j++) {
+                b = &g_ring[(from + j) % SPIKE_RING];
+                c += !used[j] && b->phase == a->phase && GameFrame(b) == GameFrame(a);
+            }
+            if (c > most) { most = c; best = i; }
+        }
+        if (best < 0)
+            break;
+        a = &g_ring[(from + best) % SPIKE_RING];
+        StackText(a, line, sizeof line);
+        TLog("TEMP spike %u stack %dx %s", number, most, line);
+        for (j = n - 1; j >= 0; j--) {
+            b = &g_ring[(from + j) % SPIKE_RING];
+            if (b->phase == a->phase && GameFrame(b) == GameFrame(a)) used[j] = 1;
+        }
+    }
+}
+
+/* ms per step of "count" samples of the slow or the normal steps */
+static double PerStep(unsigned int count, int slow)
+{
+    if (!g_run_samples[slow] || !g_run_steps[slow])
+        return 0.0;
+    return (double)count / g_run_samples[slow] * g_run_ms[slow] / g_run_steps[slow];
+}
+
+static double Excess(const unsigned int *n) { return PerStep(n[1], 1) - PerStep(n[0], 0); }
+
+/* The entries of a table (of Count or Stack: key, n[2] first) where slow steps spend the most over normal ones. */
+static int Worst(const void *table, unsigned int size, int stride, const Count **best, int want)
+{
+    int n = 0, j;
+    unsigned int i;
+    for (i = 0; i < size; i++) {
+        const Count *c = (const Count *)((const char *)table + i * stride);
+        if (!c->key || (n == want && Excess(c->n) <= Excess(best[n - 1]->n)))
+            continue;
+        if (n < want) n++;
+        for (j = n - 1; j > 0 && Excess(best[j - 1]->n) < Excess(c->n); j--)
+            best[j] = best[j - 1];
+        best[j] = c;
+    }
+    return n;
+}
+
+static void RunTable(const char *what, const Count *table, int want)
+{
+    const Count *best[20];
+    char w[112];
+    int i, n = Worst(table, SPIKE_TABLE, sizeof *table, best, want);
+    for (i = 0; i < n; i++)
+        TLog("TEMP run %s %+.3f ms/step (slow %.3f normal %.3f) %s", what, Excess(best[i]->n), PerStep(best[i]->n[1], 1),
+             PerStep(best[i]->n[0], 0), Where(best[i]->key, w, sizeof w));
+}
+
+static void SpikeRun(void)
+{
+    const Count *best[8];
+    char line[1200];
+    unsigned char used[2 * SPIKE_INTER] = {0};
+    unsigned int samples = g_run_samples[0] + g_run_samples[1];
+    int i, k, n;
+    if (!samples)
+        return;
+    TLog("TEMP run t %lu steps slow %u (frame %.2f busy %.2f) normal %u (frame %.2f busy %.2f), a sample every %.2f ms, "
+         "%u dropped", (unsigned long)GetTickCount(), g_run_steps[1],
+         g_run_steps[1] ? g_run_ms[1] / g_run_steps[1] : 0.0, g_run_steps[1] ? g_run_busy[1] / g_run_steps[1] : 0.0,
+         g_run_steps[0], g_run_steps[0] ? g_run_ms[0] / g_run_steps[0] : 0.0,
+         g_run_steps[0] ? g_run_busy[0] / g_run_steps[0] : 0.0, (g_run_ms[0] + g_run_ms[1]) / samples,
+         g_ring_dropped);
+    for (k = 0; k < 2 * SPIKE_INTER; k++) {
+        int top = -1;
+        double most = 0.0;
+        for (i = 0; i < 2 * SPIKE_INTER; i++) {
+            unsigned int c[2] = {g_run_phase[0][i], g_run_phase[1][i]};
+            if (!used[i] && (c[0] || c[1]) && (top < 0 || Excess(c) > most)) {
+                most = Excess(c);
+                top = i;
+            }
+        }
+        if (top < 0)
+            break;
+        used[top] = 1;
+        TLog("TEMP run phase %+.3f ms/step (slow %.3f normal %.3f) %s%s", most, PerStep(g_run_phase[1][top], 1),
+             PerStep(g_run_phase[0][top], 0), top & SPIKE_INTER ? "i:" : "", g_phname[top & (SPIKE_INTER - 1)]);
+    }
+    RunTable("at", g_leaf, 15);              /* 64-byte pieces of code, waits left out */
+    RunTable("game/mod", g_game, 15);        /* the innermost 64 bytes of the game or the mod */
+    RunTable("caller", g_incl, 20);          /* return addresses anywhere on the stack */
+    n = Worst(g_stacks, SPIKE_STACKS, sizeof g_stacks[0], best, 8);
+    for (i = 0; i < n; i++) {
+        const Stack *s = (const Stack *)best[i];
+        StackText(&s->s, line, sizeof line);
+        TLog("TEMP run stack %+.3f ms/step (slow %.3f normal %.3f) %s", Excess(s->n), PerStep(s->n[1], 1),
+             PerStep(s->n[0], 0), line);
+    }
+}
+
+/* The step is over: sum up the samples taken during it. */
+static void SpikeStep(double frame, double busy)
+{
+    static unsigned int blocks;
+    static DWORD reported;
+    unsigned int from = g_ring_tail, to = g_ring_head, at;
+    int race = g_step_race, skipped = g_step_skipped, slow = busy > SPIKE_BUSY_MS || skipped, i, j;
+    __asm__ __volatile__("" ::: "memory");
+    g_step_race = g_step_skipped = 0;
+    if (race && frame < 250.0) {
+        g_run_steps[slow]++;
+        g_run_ms[slow] += frame;
+        g_run_busy[slow] += busy;
+        for (at = from; at != to; at++) {
+            const Sample *s = &g_ring[at % SPIKE_RING];
+            g_run_samples[slow]++;
+            g_run_phase[slow][s->phase]++;
+            if ((s->phase & (SPIKE_INTER - 1)) == PH_WAIT)
+                continue;
+            CountAdd(g_leaf, s->eip & ~63u, slow);
+            CountAdd(g_game, GameFrame(s) & ~63u, slow);
+            for (i = 0; i < s->n; i++) {
+                for (j = 0; j < i && s->ret[j] != s->ret[i]; j++)
+                    ;
+                if (j == i)
+                    CountAdd(g_incl, s->ret[i], slow);
+            }
+            StackAdd(s, slow);
+        }
+        if (slow && to != from && blocks < SPIKE_BLOCKS)
+            SpikeBlock(++blocks, from, (int)(to - from), frame, busy, skipped);
+    }
+    __asm__ __volatile__("" ::: "memory");
+    g_ring_tail = to;
+    if (!reported)
+        reported = GetTickCount();
+    else if (GetTickCount() - reported >= 10000) {
+        reported = GetTickCount();
+        SpikeRun();
+    }
+}
+
+static void SpikeStop(void)
+{
+    if (!g_sampler)
+        return;
+    g_sampler_stop = 1;
+    WaitForSingleObject(g_sampler, 200);
+    g_sampler = NULL;
+    SpikeRun();
+}
 
 static int PText(char *text, int size, const double *ms, const double *count)
 {
     int i, at = 0;
-    for (i = 0; i < P_N && at < size; i++)
+    for (i = 0; i < P_N + V_N && at < size; i++)
         at += snprintf(text + at, size - at, " %s %.2f", g_pname[i], ms[i]);
     for (i = 0; i < C_N && at < size; i++)
-        at += snprintf(text + at, size - at, " %s %.0f", g_cname[i], count[i]);
+        at += snprintf(text + at, size - at, i < C_INTER ? " %s %.0f" : " %s %.2f", g_cname[i], count[i]);
     return at;
 }
+
+/* The CD volume (see PatchMixer): calls passed on to winmm and repeats left out, and the longest one passed on. */
+static unsigned int g_mixer_set, g_mixer_skip;
+static double g_mixer_worst;
 
 /* Called by Timing as it returns: "entered" is when the game asked for the frame's steps. */
 static void ProfileFrame(LONGLONG entered, unsigned int steps)
@@ -270,18 +831,18 @@ static void ProfileFrame(LONGLONG entered, unsigned int steps)
     static LONGLONG last, second;
     static unsigned long long last_tsc;
     static unsigned int frames, slow;
-    static double sum_frame, max_frame, sum_busy, max_busy, sum[P_N], max[P_N], csum[C_N], cmax[C_N];
+    static double sum_frame, max_frame, sum_busy, max_busy, sum[P_N + V_N], max[P_N + V_N], csum[C_N], cmax[C_N];
     LARGE_INTEGER now;
     unsigned long long tsc = __rdtsc();
-    char text[1024];
+    char text[1536];
     int i;
     QueryPerformanceCounter(&now);
     if (last && tsc > last_tsc) {
         double frame = (now.QuadPart - last) * 1000.0 / g_freq.QuadPart;
         double busy = (entered - last) * 1000.0 / g_freq.QuadPart;
-        double per_tick = frame / (double)(tsc - last_tsc), ms[P_N], count[C_N];
-        for (i = 0; i < P_N; i++) {
-            ms[i] = (double)g_pt[i] * per_tick;
+        double per_tick = frame / (double)(tsc - last_tsc), ms[P_N + V_N], count[C_N];
+        for (i = 0; i < P_N + V_N; i++) {
+            ms[i] = i < P_N ? (double)g_pt[i] * per_tick : g_pv[i - P_N];
             sum[i] += ms[i];
             if (ms[i] > max[i]) max[i] = ms[i];
         }
@@ -291,6 +852,8 @@ static void ProfileFrame(LONGLONG entered, unsigned int steps)
             if (count[i] > cmax[i]) cmax[i] = count[i];
         }
         busy -= ms[P_WAIT];              /* the waits between a step's frames are idle time */
+        if (g_sampling)
+            SpikeStep(frame, busy);
         frames++;
         sum_frame += frame;
         sum_busy += busy;
@@ -303,13 +866,16 @@ static void ProfileFrame(LONGLONG entered, unsigned int steps)
                  steps, text);
         }
         if (now.QuadPart - second >= g_freq.QuadPart) {
-            for (i = 0; i < P_N; i++) sum[i] /= frames;
+            for (i = 0; i < P_N + V_N; i++) sum[i] /= frames;
             for (i = 0; i < C_N; i++) csum[i] /= frames;
             PText(text, sizeof text, sum, csum);
             TLog("TEMP second t %lu frames %u slow %u frame %.2f busy %.2f | avg%s", (unsigned long)GetTickCount(),
                  frames, slow, sum_frame / frames, sum_busy / frames, text);
             PText(text, sizeof text, max, cmax);
             TLog("TEMP second max frame %.2f busy %.2f |%s", max_frame, max_busy, text);
+            TLog("TEMP second mixer set %u skipped %u worst %.2f ms", g_mixer_set, g_mixer_skip, g_mixer_worst);
+            g_mixer_set = g_mixer_skip = 0;
+            g_mixer_worst = 0.0;
             frames = slow = 0;
             sum_frame = max_frame = sum_busy = max_busy = 0.0;
             memset(sum, 0, sizeof sum); memset(max, 0, sizeof max);
@@ -320,6 +886,7 @@ static void ProfileFrame(LONGLONG entered, unsigned int steps)
         second = now.QuadPart;
     memset(g_pt, 0, sizeof g_pt);
     memset(g_pc, 0, sizeof g_pc);
+    memset(g_pv, 0, sizeof g_pv);
     last = now.QuadPart;
     last_tsc = tsc;
 }
@@ -339,6 +906,7 @@ static unsigned int g_steps = 1;    /* and how many steps the limiter returned *
 static void WaitUntil(LONGLONG due)
 {
     LARGE_INTEGER now;
+    int phase = Phase(PH_WAIT);
     for (;;) {
         QueryPerformanceCounter(&now);
         if (now.QuadPart >= due)
@@ -346,6 +914,7 @@ static void WaitUntil(LONGLONG due)
         if (due - now.QuadPart > g_freq.QuadPart / 500)   /* more than 2 ms to go: give the CPU away */
             Sleep(1);
     }
+    g_phase = phase;
 }
 
 /* Wait until at least one logic step is due; return how many are (the game runs them, then draws one frame). */
@@ -394,6 +963,7 @@ unsigned int __cdecl __attribute__((force_align_arg_pointer)) Timing(void)
 
 static void WINAPI QuickExit(UINT code)
 {
+    SpikeStop();
     TFlush();
     Log("Quit (code %u): process ended without unloading the DLLs", code);
     TerminateProcess(GetCurrentProcess(), code);
@@ -417,6 +987,70 @@ static int PatchMessageBox(void)
         return 0;
     g_msgbox = (int (WINAPI *)(HWND, LPCSTR, LPCSTR, UINT))*slot;
     *slot = (void *)LoggedMessageBox;
+    VirtualProtect(slot, 4, old, &old);
+    return 1;
+}
+
+/* CD volume. The game is a PlayStation port and sets the CD volume through the Windows mixer as the PS1 sound chip's,
+ * again with the value the mixer already has. Under Wine such a call can restart winmm's device thread and wait about
+ * 11 ms for it (seen with the sampler: WINMM_StartDevicesThread under mixerSetControlDetails at 0x486BCD, during the
+ * logic), which left that step without its intermediate frame. A call that repeats the last value that was set is
+ * answered without asking winmm. */
+#define IAT_MIXERSET     0x00AE651Cu  /* bug.exe's import slot for WINMM!mixerSetControlDetails */
+#define MIXER_SET_CALL   0x00486BCDu  /* call [IAT_MIXERSET]: the CD volume */
+#define MIXER_CONTROLS   4
+typedef MMRESULT (WINAPI *MixerSet)(HMIXEROBJ, LPMIXERCONTROLDETAILS, DWORD);
+static MixerSet g_mixer;
+static struct { HMIXEROBJ mixer; DWORD control, value; int known; } g_mixer_last[MIXER_CONTROLS];
+
+static MMRESULT WINAPI __attribute__((force_align_arg_pointer))
+QuietMixerSet(HMIXEROBJ mixer, LPMIXERCONTROLDETAILS d, DWORD flags)
+{
+    static unsigned int next;
+    LARGE_INTEGER before, after;
+    MMRESULT result;
+    DWORD value = 0;
+    double ms;
+    /* only the game's form is remembered: one unsigned value of one channel of a control */
+    int i, simple = flags == MIXER_OBJECTF_HMIXER && d && d->cbStruct >= sizeof *d && d->cChannels == 1 &&
+                    !d->cMultipleItems && d->cbDetails == sizeof value && d->paDetails;
+    for (i = 0; simple && i < MIXER_CONTROLS; i++)
+        if (g_mixer_last[i].known && g_mixer_last[i].mixer == mixer && g_mixer_last[i].control == d->dwControlID)
+            break;
+    if (simple) {
+        value = *(const DWORD *)d->paDetails;
+        if (i < MIXER_CONTROLS && g_mixer_last[i].value == value) {
+            g_mixer_skip++;
+            return MMSYSERR_NOERROR;
+        }
+    }
+    QueryPerformanceCounter(&before);
+    result = g_mixer(mixer, d, flags);
+    QueryPerformanceCounter(&after);
+    ms = (after.QuadPart - before.QuadPart) * 1000.0 / g_freq.QuadPart;
+    g_mixer_set++;
+    if (ms > g_mixer_worst) g_mixer_worst = ms;
+    if (simple) {
+        if (i == MIXER_CONTROLS)
+            i = (int)(next++ % MIXER_CONTROLS);
+        g_mixer_last[i].mixer = mixer;
+        g_mixer_last[i].control = d->dwControlID;
+        g_mixer_last[i].value = value;
+        g_mixer_last[i].known = result == MMSYSERR_NOERROR;   /* a failed one is asked again */
+    }
+    return result;
+}
+
+static int PatchMixer(void)
+{
+    static const unsigned char call[6] = {0xFF, 0x15, 0x1C, 0x65, 0xAE, 0x00};
+    void **slot = (void **)IAT_MIXERSET;
+    DWORD old;
+    if (memcmp((const void *)MIXER_SET_CALL, call, sizeof call) || !*slot ||
+        !VirtualProtect(slot, 4, PAGE_READWRITE, &old))
+        return 0;
+    g_mixer = (MixerSet)*slot;
+    *slot = (void *)QuietMixerSet;
     VirtualProtect(slot, 4, old, &old);
     return 1;
 }
@@ -522,13 +1156,21 @@ static void Narrow2D(unsigned char *b, unsigned int from, unsigned int to)
     }
 }
 
-void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag2D(void *ot)
+static void DrawOTag2DNow(void *ot)
 {
     unsigned char *b = (unsigned char *)GetModuleHandleA("r_3dfx2.dll");
     unsigned int n0 = b ? *(unsigned int *)(b + R3_BATCH_N) : 0;
     ((void (__cdecl *)(void *))DRAW_OTAG)(ot);
     if (b && g_k > 1.01f)
         Narrow2D(b, n0, *(unsigned int *)(b + R3_BATCH_N));
+}
+
+
+void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag2D(void *ot)
+{
+    int phase = Phase(PH_2D);
+    DrawOTag2DNow(ot);
+    g_phase = phase;
 }
 
 static int HookCall(unsigned int site, unsigned int target, const void *to)
@@ -986,6 +1628,7 @@ static int ExactView(int set, long long view[3], int *point)
                                              {0x00AE5924u, 0x00AE5930u, 0x00AE593Cu}};
     static const unsigned int tr[3] = {GTE_TR_X, GTE_TR_Y, GTE_TR_Z};
     const short *r = (const short *)GTE_R;
+    long long whole[3];
     int p[3], e[3], i, j;
     for (j = 0; j < 3; j++)
         p[j] = *(volatile int *)input[set][j];
@@ -995,6 +1638,14 @@ static int ExactView(int set, long long view[3], int *point)
             sum += (long long)r[g_column[i][j]] * p[j];
         if ((int)(sum >> 12) + *(volatile int *)tr[i] != *(volatile int *)(VIEW_X + i * 4))
             return 0;
+        whole[i] = sum;
+    }
+    if (!g_sub.on) {                     /* the point is p itself: its rotation is made already */
+        *point = -1;
+        for (i = 0; i < 3; i++)
+            view[i] = ((whole[i] * 16 + (1 << (15 - FINE_BITS))) >> (16 - FINE_BITS)) +
+                      (long long)*(volatile int *)tr[i] * FINE;
+        return 1;
     }
     *point = SubPoint(p, e);
     for (i = 0; i < 3; i++) {
@@ -1006,10 +1657,22 @@ static int ExactView(int set, long long view[3], int *point)
     return 1;
 }
 
-/* Called from every projection once the screen centre is added (integer code only: the game's registers are saved
- * by the stub, the FPU is not), with the set of input globals the vertex came from (-1: unknown): the point is
+/* a * b / d truncated towards zero, as the 64-bit integer division, which is a slow library call on 32-bit x86: a
+ * double holds these products exactly (under 2^53) and its quotient truncates to the same integer (d under 2^31). The
+ * SSE registers only: the FPU is the game's. A tiny d (not met in practice) takes the integer division. */
+static inline __attribute__((always_inline, target("sse2"))) int MulDivTrunc(int a, int b, int d)
+{
+    if (d < 16 * FINE)
+        return (int)((long long)a * b / d);
+    return _mm_cvttsd_si32(_mm_div_sd(_mm_mul_sd(_mm_cvtsi32_sd(_mm_setzero_pd(), a),
+                                                 _mm_cvtsi32_sd(_mm_setzero_pd(), b)),
+                                      _mm_cvtsi32_sd(_mm_setzero_pd(), d)));
+}
+
+/* Called from every projection once the screen centre is added (integer code and SSE only: the game's registers are
+ * saved by the stub, the FPU is not), with the set of input globals the vertex came from (-1: unknown): the point is
  * projected again with the fine camera and subdivision, and its depth recorded. */
-void __cdecl __attribute__((force_align_arg_pointer)) ProjectionEnd(int set)
+void __cdecl __attribute__((force_align_arg_pointer, target("sse2"))) ProjectionEnd(int set)
 {
     int h = *(volatile int *)PROJ_H, z = *(volatile int *)VIEW_Z;
     int fine = g_fine && *(volatile int *)GTE_TR_X == g_fine_tr[0] && *(volatile int *)GTE_TR_Y == g_fine_tr[1] &&
@@ -1017,13 +1680,13 @@ void __cdecl __attribute__((force_align_arg_pointer)) ProjectionEnd(int set)
     long long view[3], zz;
     int x, y, cx, cy, i, exact, point = -1;
     unsigned int w = W_ONE;
-    unsigned long long began = PStart(), part;
+    unsigned long long began = PStartFine(), part;
     PCount(C_PROJ);
     for (i = 0; i < 3; i++)
         view[i] = (long long)*(volatile int *)(VIEW_X + i * 4) * FINE;
-    part = PStart();
+    part = PStartFine();
     exact = g_finesub && set >= 0 && ExactView(set, view, &point);
-    PEnd(P_SUB, part);
+    PEndFine(P_SUB, part);
     if (fine)
         for (i = 0; i < 3; i++)
             view[i] += g_fine_d[i];
@@ -1031,8 +1694,8 @@ void __cdecl __attribute__((force_align_arg_pointer)) ProjectionEnd(int set)
     if (z <= h && zz < (long long)g_znear * FINE)                          /* the near branch draws from g_znear */
         zz = (long long)g_znear * FINE;
     if ((fine || exact) && zz > 0) {
-        *(volatile int *)SCR_SX = *(volatile int *)CENTRE_X + (int)(g_hx * view[0] / zz);
-        *(volatile int *)SCR_SY = *(volatile int *)CENTRE_Y + (int)(g_hy * view[1] / zz);
+        *(volatile int *)SCR_SX = *(volatile int *)CENTRE_X + MulDivTrunc(g_hx, (int)view[0], (int)zz);
+        *(volatile int *)SCR_SY = *(volatile int *)CENTRE_Y + MulDivTrunc(g_hy, (int)view[1], (int)zz);
     }
     /* Near clipping rebuilds what is nearer than NearPlane from its view coordinates, but finds them by the screen
      * point, and there points of one line along the view share it: moved by up to 3 subpixels, by their depth */
@@ -1042,7 +1705,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) ProjectionEnd(int set)
         *(volatile int *)SCR_SY += spread >> 2;
     }
     if (!g_persp && point < 0) {
-        PEnd(P_PROJ, began);
+        PEndFine(P_PROJ, began);
         return;
     }
     x = Clamp(*(volatile int *)SCR_SX, -CLAMP_ALL, CLAMP_ALL);
@@ -1054,14 +1717,14 @@ void __cdecl __attribute__((force_align_arg_pointer)) ProjectionEnd(int set)
         g_sub.drawn |= 1u << point;
     }
     if (!g_persp) {
-        PEnd(P_PROJ, began);
+        PEndFine(P_PROJ, began);
         return;
     }
-    part = PStart();
+    part = PStartFine();
     if (g_cardraw && g_diag)
         CarPointPut(DepthKey(x, y));
     if (h > 0 && zz > 0)
-        w = (unsigned int)(((long long)h * W_ONE * FINE) / zz);
+        w = (unsigned int)MulDivTrunc(h * FINE, W_ONE, (int)zz);
     if (!w) w = 1;
     RecordPut(DepthKey(x, y), DepthKey(cx, cy), w, view, *(volatile int *)CENTRE_X, *(volatile int *)CENTRE_Y);
     DepthPut(DepthKey(x, y), w);
@@ -1073,8 +1736,8 @@ void __cdecl __attribute__((force_align_arg_pointer)) ProjectionEnd(int set)
         if (cx != x || cy != y)
             ViewPut(DepthKey(cx, cy), view, centre_x, centre_y);
     }
-    PEnd(P_RECORD, part);
-    PEnd(P_PROJ, began);
+    PEndFine(P_RECORD, part);
+    PEndFine(P_PROJ, began);
 }
 
 /* Perspective correction: the 3dfx renderer (r_3dfx2.dll, offsets from its base) */
@@ -1791,6 +2454,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
 {
     unsigned int site = (const unsigned char *)__builtin_return_address(0) - 5 - g_r3;
     unsigned long long began = PStart(), part;
+    int phase = Phase(PH_PRECLIP);
     g_premultiplied = 0;
     g_zk = 0.0;
     g_exact.n = g_carpoly = 0;
@@ -1899,6 +2563,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
         in = poly;
     }
     PEnd(P_PRECLIP, began);
+    g_phase = phase;
     ((void (__cdecl *)(ClipList *, void *))(g_r3 + R3_CLIP_Y))(in, out);
 }
 
@@ -1939,11 +2604,13 @@ static float g_ooz[R3_MAX_POLYS][BATCH_VERTS];
 static unsigned char g_zn[R3_MAX_POLYS];          /* vertex count of a batch polygon with depth, else 0 */
 static int g_zany;                                /* the batch has polygons with depth */
 static int g_zon, g_zfunc, g_zmask;               /* the depth buffer is on, and its state */
+static int g_zphase;                              /* sampler: the phase the batch began in */
 
 /* Before the renderer clips an untextured polygon: each vertex's W rides through the clippers in its free field. */
 void __cdecl __attribute__((force_align_arg_pointer)) PreClipPlain(ClipList *in, void *out)
 {
     unsigned long long began = PStart();
+    int phase = Phase(PH_PRECLIP);
     g_zk = 0.0;
     if (g_in3d && in->n > 0 && in->n <= 4) {
         int ox = *(short *)(g_r3 + R3_OFS_X), oy = *(short *)(g_r3 + R3_OFS_X + 4);
@@ -1963,6 +2630,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClipPlain(ClipList *in,
             g_zk = 1.0;
     }
     PEnd(P_PRECLIP, began);
+    g_phase = phase;
     ((void (__cdecl *)(ClipList *, void *))(g_r3 + R3_CLIP_Y))(in, out);
 }
 
@@ -2013,10 +2681,12 @@ static void DepthState(int func, int mask)
 /* depths are interpolated and rounded: a margin of 0.2% and one step of the 16-bit buffer */
 #define ZT_HIDES(hi, lo) ((hi) * 1.002f + 1.0f > (lo) * DEPTH_TOLERANCE)
 
+#define ZT_NEVER      0xFFFF            /* no later polygon needs the depth */
+
 typedef struct { float x0, y0, x1, y1, lo, hi; } ZBox;
 static int g_zskip;                     /* INI DepthSkip */
-static int g_zplanned;                  /* g_zwrite is this batch's */
-static unsigned char g_zwrite[R3_MAX_POLYS];
+static int g_zplanned;                  /* g_zdue is this batch's */
+static unsigned short g_zdue[R3_MAX_POLYS];       /* the first polygon that needs polygon i's depth written */
 static ZBox g_zbox[R3_MAX_POLYS];
 static int g_zhead[ZT_H][ZT_W];
 static float g_ztlo[ZT_H][ZT_W];        /* the farthest depth filed in the tile */
@@ -2072,9 +2742,9 @@ static void DepthPlan(const unsigned char *batch, const int *abr, unsigned int c
         }
     for (i = (int)count - 1; i >= 0; i--) {
         const unsigned char *v = batch + i * R3_STRIDE + 4;
-        int n = g_zn[i], tx0, ty0, tx1, ty1, need = 0;
+        int n = g_zn[i], tx0, ty0, tx1, ty1, due = ZT_NEVER;
         ZBox *b = &g_zbox[i];
-        g_zwrite[i] = 1;
+        g_zdue[i] = ZT_NEVER;
         if (!n)
             continue;
         b->x0 = b->y0 = b->lo = 1e30f;
@@ -2095,25 +2765,30 @@ static void DepthPlan(const unsigned char *batch, const int *abr, unsigned int c
         }
         tx0 = ZTile(b->x0, ZT_W); tx1 = ZTile(b->x1, ZT_W);
         ty0 = ZTile(b->y0, ZT_H); ty1 = ZTile(b->y1, ZT_H);
-        if (!abr[i] && !(*(const float *)(v + GV_A) < 254.0f)) {         /* opaque: does anything need its depth? */
-            for (y = ty0; y <= ty1 && !need; y++)
-                for (x = tx0; x <= tx1 && !need; x++) {
+        if (!abr[i] && !(*(const float *)(v + GV_A) < 254.0f)) {         /* opaque: who needs its depth first? */
+            for (y = ty0; y <= ty1 && due > i + 1; y++)
+                for (x = tx0; x <= tx1 && due > i + 1; x++) {
                     if (g_zhead[y][x] == ZT_FULL) {
-                        need = 1;
+                        due = i + 1;
                         break;
                     }
                     if (!ZT_HIDES(b->hi, g_ztlo[y][x]))
                         continue;
-                    for (k = g_zhead[y][x]; k >= 0 && !need; k = g_znode[k].next) {
+                    /* a tile's polygons were filed from the last one: from its head they come in drawing order */
+                    for (k = g_zhead[y][x]; k >= 0; k = g_znode[k].next) {
                         const ZBox *o;
                         j = g_znode[k].poly;
+                        if (j >= due)
+                            break;
                         o = &g_zbox[j];
-                        need = ZT_HIDES(b->hi, o->lo) && b->x0 < o->x1 && o->x0 < b->x1 && b->y0 < o->y1 &&
-                               o->y0 < b->y1 &&
-                               (n < 3 || g_zn[j] < 3 || !Apart(v, n, batch + j * R3_STRIDE + 4, g_zn[j]));
+                        if (ZT_HIDES(b->hi, o->lo) && b->x0 < o->x1 && o->x0 < b->x1 && b->y0 < o->y1 &&
+                            o->y0 < b->y1 && (n < 3 || g_zn[j] < 3 || !Apart(v, n, batch + j * R3_STRIDE + 4, g_zn[j]))) {
+                            due = j;
+                            break;
+                        }
                     }
                 }
-            g_zwrite[i] = (unsigned char)need;
+            g_zdue[i] = (unsigned short)due;
         }
         for (y = ty0; y <= ty1; y++)
             for (x = tx0; x <= tx1; x++) {
@@ -2148,6 +2823,58 @@ static void DepthStart(void)
 
 static unsigned long long g_batch_began;
 
+/* Renderer state (see the top): what the renderer asked for last, and what is set. */
+#define R3_SET_MODE   0x4E20u       /* cdecl (blend mode, textured): colour, alpha and blend functions */
+#define R3_GR_TEXSOURCE 0xD1A8u     /* grTexSource(tmu, address, even/odd, info) */
+
+typedef struct { int abr, textured, tmu; unsigned int address, evenodd; void *info; } BatchState;
+static BatchState g_want, g_set;
+static int g_set_mode, g_set_tex;   /* g_set holds what was set in this batch */
+static BatchState g_pstate[R3_MAX_POLYS];          /* what a waiting depth draw is drawn with */
+static unsigned short g_zpend[R3_MAX_POLYS];      /* the polygons whose depth draw is waiting */
+static unsigned int g_npend;
+static int g_zfirst;                /* the first polygon that needs one of them */
+
+static void ApplyState(const BatchState *s)
+{
+    if (!g_set_mode || s->abr != g_set.abr || s->textured != g_set.textured) {
+        ((void (__cdecl *)(int, int))(g_r3 + R3_SET_MODE))(s->abr, s->textured);
+        g_set.abr = s->abr;
+        g_set.textured = s->textured;
+        g_set_mode = 1;
+    }
+    if (s->textured && (!g_set_tex || s->address != g_set.address || s->info != g_set.info || s->tmu != g_set.tmu ||
+                        s->evenodd != g_set.evenodd)) {
+        GR(void (__stdcall *)(int, unsigned int, unsigned int, void *), R3_GR_TEXSOURCE)(s->tmu, s->address,
+                                                                                       s->evenodd, s->info);
+        g_set.tmu = s->tmu;
+        g_set.address = s->address;
+        g_set.evenodd = s->evenodd;
+        g_set.info = s->info;
+        g_set_tex = 1;
+    }
+}
+
+/* In place of the batch loop's two calls of the renderer's mode function. */
+void __cdecl __attribute__((force_align_arg_pointer)) BatchMode(int abr, int textured)
+{
+    g_want.abr = abr;
+    g_want.textured = textured;
+    if (!textured)
+        ApplyState(&g_want);                                 /* a textured one's: with its texture */
+}
+
+/* In place of the batch loop's grTexSource, after BatchMode. */
+void __stdcall __attribute__((force_align_arg_pointer)) BatchTexture(int tmu, unsigned int address,
+                                                                     unsigned int evenodd, void *info)
+{
+    g_want.tmu = tmu;
+    g_want.address = address;
+    g_want.evenodd = evenodd;
+    g_want.info = info;
+    ApplyState(&g_want);
+}
+
 static void DrawBatch(unsigned char *v, int n, int line)
 {
     if (line)
@@ -2163,6 +2890,32 @@ static void SetOoz(unsigned char *v, const float *ooz, int n, float scale)
         *(float *)(v + i * R3_VSTRIDE + GV_OOZ) = ooz[i] * scale;
 }
 
+/* The waiting depth draws, all at once: depth only, each with its own texture for the alpha test. */
+static void DepthFlush(void)
+{
+    unsigned long long began = PStart();
+    unsigned int k;
+    int phase = Phase(PH_ZPASS);
+    PCount(C_ZFLUSH);
+    DepthState(GR_GEQUAL, 1);
+    GR(Gr2, R3_GR_COLORMASK)(0, 0);
+    GR(Gr1, R3_GR_ALPHATEST)(GR_GREATER);                    /* invisible texels write no depth */
+    for (k = 0; k < g_npend; k++) {
+        unsigned int at = g_zpend[k];
+        unsigned char *v = g_r3 + R3_BATCH + at * R3_STRIDE + 4;
+        ApplyState(&g_pstate[at]);
+        SetOoz(v, g_ooz[at], g_zn[at], 1.0f);
+        DrawBatch(v, g_zn[at], g_zn[at] == 2);
+    }
+    GR(Gr1, R3_GR_ALPHATEST)(GR_ALWAYS);
+    GR(Gr2, R3_GR_COLORMASK)(1, 0);
+    ApplyState(&g_want);                                     /* the polygon about to be drawn */
+    g_npend = 0;
+    g_zfirst = ZT_NEVER;
+    PEnd(P_ZPASS, began);
+    g_phase = phase;
+}
+
 static void DrawWithDepth(unsigned char *v, int n, int line)
 {
     unsigned int at = (unsigned int)(v - (g_r3 + R3_BATCH + 4)) / R3_STRIDE;
@@ -2174,12 +2927,17 @@ static void DrawWithDepth(unsigned char *v, int n, int line)
     if (!g_zon) {
         unsigned int count = *(unsigned int *)(g_r3 + R3_BATCH_N);
         g_batch_began = began = PStart();
+        g_zphase = Phase(PH_BATCH);
         DepthStart();
         PEnd(P_ZCLEAR, began);
+        g_npend = 0;
+        g_zfirst = ZT_NEVER;
         g_zplanned = g_zskip && count <= R3_MAX_POLYS;
         if (g_zplanned) {
             began = PStart();
+            g_phase = PH_ZPLAN;
             DepthPlan(g_r3 + R3_BATCH, (const int *)(g_r3 + R3_BATCH_ABR), count);
+            g_phase = PH_BATCH;
             PEnd(P_ZPLAN, began);
         }
     }
@@ -2188,15 +2946,25 @@ static void DrawWithDepth(unsigned char *v, int n, int line)
         DrawBatch(v, n, line);
         return;
     }
+    if (g_npend && (int)at >= g_zfirst)
+        DepthFlush();
     PCount(C_ZDRAW);
     SetOoz(v, g_ooz[at], n, DEPTH_TOLERANCE);
     DepthState(GR_GEQUAL, 0);
     DrawBatch(v, n, line);
     if (((const int *)(g_r3 + R3_BATCH_ABR))[at] || *(const float *)(v + GV_A) < 254.0f)
         return;                                              /* semi-transparent: tested only */
-    if (g_zplanned && !g_zwrite[at]) {
-        PCount(C_ZSKIP);
-        return;                                              /* nothing drawn later can fail against it */
+    if (g_zplanned) {
+        if (g_zdue[at] == ZT_NEVER) {
+            PCount(C_ZSKIP);
+            return;                                          /* nothing drawn later can fail against it */
+        }
+        PCount(C_ZWRITE);
+        g_pstate[at] = g_want;
+        g_zpend[g_npend++] = (unsigned short)at;
+        if (g_zdue[at] < g_zfirst)
+            g_zfirst = g_zdue[at];
+        return;
     }
     PCount(C_ZWRITE);
     began = PStart();
@@ -2228,11 +2996,13 @@ void __cdecl __attribute__((force_align_arg_pointer)) DepthEnd(void)
         g_pc[C_POLYS] += *(unsigned int *)(g_r3 + R3_BATCH_N);
     if (g_zon) {
         PEnd(P_BATCH, g_batch_began);
+        g_phase = g_zphase;
         DepthState(GR_ALWAYS, 1);
         GR(Gr1, R3_GR_DEPTHMODE)(GR_DISABLE);
         g_zon = 0;
     }
     g_zany = 0;
+    g_set_mode = g_set_tex = 0;                              /* other code sets these between batches */
     memset(g_zn, 0, sizeof g_zn);
     *(unsigned int *)(g_r3 + R3_BATCH_N) = 0;
 }
@@ -2254,14 +3024,16 @@ static int PatchCall(unsigned char *at, const void *to, int len)
     return 1;
 }
 
-/* The six untextured clip calls, the ten x clip calls and RenderScene's two draws and batch reset. All or nothing. */
+/* The six untextured clip calls, the ten x clip calls and RenderScene's two draws, three state calls and batch reset.
+ * All or nothing. */
 static int HookDepth(unsigned char *b)
 {
     static const unsigned int clipy[6] = {0x27AF, 0x2B04, 0x2DAC, 0x3EAF, 0x4204, 0x456C};
     static const unsigned int clipx[10] = {0x1429, 0x196C, 0x1E66, 0x240F, 0x27C1, 0x2B16, 0x2DBE, 0x3EC1, 0x4216,
                                            0x457E};
-    static const unsigned int fn[7] = {R3_GR_ALPHATEST, R3_GR_ALPHAREF, R3_GR_CLEAR, R3_GR_COLORMASK,
-                                       R3_GR_DEPTHFUNC, R3_GR_DEPTHMODE, R3_GR_DEPTHMASK};
+    static const unsigned int fn[8] = {R3_GR_ALPHATEST, R3_GR_ALPHAREF, R3_GR_CLEAR, R3_GR_COLORMASK,
+                                       R3_GR_DEPTHFUNC, R3_GR_DEPTHMODE, R3_GR_DEPTHMASK, R3_GR_TEXSOURCE};
+    static const unsigned int mode[2] = {0x5047, 0x5059};
     unsigned char *line = b + 0x508C, *poly = b + 0x5096, *reset = b + 0x50B2;
     unsigned int base = (unsigned int)(UINT_PTR)b, i;
     for (i = 0; i < 6; i++)
@@ -2270,7 +3042,12 @@ static int HookDepth(unsigned char *b)
     for (i = 0; i < 10; i++)
         if (b[clipx[i]] != 0xE8 || clipx[i] + 5 + *(int *)(b + clipx[i] + 1) != R3_CLIP_X)
             return 0;
-    for (i = 0; i < 7; i++)
+    for (i = 0; i < 2; i++)
+        if (b[mode[i]] != 0xE8 || mode[i] + 5 + *(int *)(b + mode[i] + 1) != R3_SET_MODE)
+            return 0;
+    if (b[0x5078] != 0xFF || b[0x5079] != 0x15 || *(unsigned int *)(b + 0x507A) != base + R3_GR_TEXSOURCE)
+        return 0;
+    for (i = 0; i < 8; i++)
         if (!*(void **)(b + fn[i]))
             return 0;
     if (line[0] != 0xFF || line[1] != 0x15 || *(unsigned int *)(line + 2) != base + R3_GR_LINE ||
@@ -2286,6 +3063,12 @@ static int HookDepth(unsigned char *b)
             return 0;
     for (i = 0; i < 6; i++)
         if (!HookCall(base + clipy[i], base + R3_CLIP_Y, (const void *)PreClipPlainEntry))
+            return 0;
+    /* the state hooks together (they were checked above), then the draws, which record what was asked for */
+    if (!PatchCall(b + 0x5078, (const void *)BatchTexture, 6))
+        return 0;
+    for (i = 0; i < 2; i++)
+        if (!HookCall(base + mode[i], base + R3_SET_MODE, (const void *)BatchMode))
             return 0;
     return PatchCall(line, (const void *)DepthLine, 6) && PatchCall(poly, (const void *)DepthPolygon, 6);
 }
@@ -2380,7 +3163,7 @@ static int HookRenderer(unsigned char *b)
     }
     Log("Perspective correction: 8 calls hooked in r_3dfx2.dll");
     if (g_depthbuf)
-        Log(HookDepth(b) ? "Depth buffer: 19 places hooked in r_3dfx2.dll"
+        Log(HookDepth(b) ? "Depth buffer: 22 places hooked in r_3dfx2.dll"
                          : "Depth buffer: r_3dfx2.dll not as expected, painter's order as before");
     return 1;
 }
@@ -2449,6 +3232,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
     int *clip[4], old_clip[4];
     int i;
     unsigned long long began = PStart(), part;
+    int phase;
     if (!b) {
         ((void (__cdecl *)(void *))DRAW_OTAG)(ot);
         return;
@@ -2480,6 +3264,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
         for (i = 0; i < 4; i++)
             *clip[i] += i < 2 ? -1 : 1;
     part = PStart();
+    phase = Phase(PH_WALK);
     ((void (__cdecl *)(void *))DRAW_OTAG)(ot);
     PEnd(P_WALK, part);
     if (g_in3d) {
@@ -2499,6 +3284,8 @@ void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
     for (i = 0; i < 4; i++)
         *clip[i] = old_clip[i];
     PEnd(P_DRAW3D, began);
+    /* the step's own frame: the game goes on with its 2D list and the logic */
+    g_phase = g_in_between ? phase : PH_LOGIC;
 }
 
 /* Steady camera. Every frame FUN_00407F8E runs the logic, updates the cameras (FUN_0046BDD0 at 0x40A68F, 0x40A6AF),
@@ -2729,9 +3516,55 @@ int g_replay;                       /* the builders are running for an intermedi
 static unsigned int g_step = 2;     /* race frames built, to know that two poses are consecutive */
 static int g_planned;               /* the state before this step's scene building is saved */
 static int g_steadycam;             /* INI SteadyCamera */
-static double g_cost;               /* what one intermediate frame took lately, in performance counts */
+/* The last costs, in performance counts: of one intermediate frame and of the game's own work in a step */
+#define RECENT        32
+typedef struct { double v[RECENT]; int n, at; } Recent;
+static Recent g_icost, g_mcost;
+static double g_decay = 1.0;        /* lowers g_icost's estimate while none is drawn, so that one is tried again */
 static LONGLONG g_left;             /* when the race frame's limiter call was last returned from */
-static double g_work;               /* the game's own work between two of those */
+
+static void RecentAdd(Recent *r, double v)
+{
+    double most = 2.0 * (double)g_freq.QuadPart / g_rate;    /* a hitch counts as two steps */
+    r->v[r->at] = v < most ? v : most;
+    r->at = (r->at + 1) % RECENT;
+    if (r->n < RECENT)
+        r->n++;
+}
+
+/* The 75th percentile, 0 while there is nothing. */
+static double RecentHigh(const Recent *r)
+{
+    double sorted[RECENT];
+    int i, j;
+    if (!r->n)
+        return 0.0;
+    for (i = 0; i < r->n; i++) {
+        double v = r->v[i];
+        for (j = i; j > 0 && sorted[j - 1] > v; j--)
+            sorted[j] = sorted[j - 1];
+        sorted[j] = v;
+    }
+    return sorted[(r->n - 1) * 3 / 4];
+}
+
+static int InRace(void);
+
+/* TEMP profiler: a frame was shown at "when" (the game's own flip: as the limiter's call returns). */
+static void Presented(LONGLONG when)
+{
+    static LONGLONG last;
+    if (!g_profile)
+        return;
+    if (last && g_parts > 1 && InRace()) {
+        double gap = (when - last) * 1000.0 / g_freq.QuadPart;
+        if (gap > g_pv[V_GAP])
+            g_pv[V_GAP] = gap;
+        if (gap > 1500.0 / (g_parts * g_rate))
+            PCount(C_LONG);
+    }
+    last = when;
+}
 
 /* The game's data: everything but the two primitive buffers (the step's frame stays in one, the intermediate frames
  * go into the other) and the sound structures, which the sound thread writes. */
@@ -2773,7 +3606,7 @@ static void StateSave(void)
 {
     unsigned char *to = g_before;
     unsigned long long began = PStart();
-    int r;
+    int r, phase = Phase(PH_SAVE);
     for (r = 0; r < REGIONS; r++) {
         unsigned int n = g_region[r].to - g_region[r].from;
         memcpy(to, (const void *)(UINT_PTR)g_region[r].from, n);
@@ -2782,6 +3615,8 @@ static void StateSave(void)
     g_seed = RandSeed();
     g_seed_before = *g_seed;
     PEnd(P_STATE, began);
+    PEnd(P_SAVE, began);
+    g_phase = phase;
 }
 
 /* enter: put the saved data back, keeping what differs; else: put the kept data back again. */
@@ -2790,7 +3625,7 @@ static void StateSwap(int enter)
     unsigned long long began = PStart();
     unsigned int at = 0, block = 0, off;
     static int seed_after;
-    int r;
+    int r, phase = Phase(PH_SWAP);
     for (r = 0; r < REGIONS; r++) {
         unsigned char *mem = (unsigned char *)(UINT_PTR)g_region[r].from;
         unsigned int size = g_region[r].to - g_region[r].from;
@@ -2817,6 +3652,7 @@ static void StateSwap(int enter)
     } else
         *g_seed = seed_after;
     PEnd(P_STATE, began);
+    g_phase = phase;
 }
 
 static unsigned int g_interp_states;  /* TEMP test (INI InterpStates, a bit per extra game state, e.g. 4 = state 2) */
@@ -2918,9 +3754,11 @@ static void CamInterpolate(unsigned char *cam, int k, int parts)
 void __cdecl __attribute__((force_align_arg_pointer)) SteadySky(unsigned char *cam)
 {
     unsigned long long began;
+    PLap(P_GHEAD, &g_mark);
     /* the state for this step's intermediate frames, if they are likely to be wanted */
+    /* (a wide margin: FrameWait decides, once it knows how late the step is) */
     g_planned = g_parts > 1 && InRace() &&
-                g_work + g_cost < (double)g_freq.QuadPart / g_rate;
+                RecentHigh(&g_mcost) + RecentHigh(&g_icost) * g_decay < 1.25 * g_freq.QuadPart / g_rate;
     if (g_planned)
         StateSave();
     began = PStart();
@@ -2934,6 +3772,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadySky(unsigned char *c
     if (g_parts > 1)
         CamRecord((unsigned char *)CAM_FIRST);
     PEnd(P_CAM, began);
+    g_phase = PH_SCENE;
     ((void (__cdecl *)(void *))SKY_DRAW)(cam);
 }
 
@@ -2941,6 +3780,8 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadySky(unsigned char *c
 void __cdecl __attribute__((force_align_arg_pointer)) SteadyDrawn(void)
 {
     unsigned long long began = PStart();
+    PLap(P_GBUILD, &g_mark);
+    g_phase = PH_TAIL;
     CamRelease(&g_cam[0], (unsigned char *)CAM_FIRST);
     CamRelease(&g_cam[1], (unsigned char *)(CAM_FIRST + CAM_NEXT));
     PEnd(P_CAM, began);
@@ -3241,8 +4082,12 @@ static void RenderBetween(int k, int parts)
     void (__cdecl *const put_env)(void *) = (void (__cdecl *)(void *))PUT_DRAW_ENV;
     unsigned char clear3d = env[ENV_CLEAR], clear2d = cdb[CDB_2D_ENV + ENV_CLEAR];
     unsigned int depth;
+    unsigned long long began = PStart(), lap = began, proj = g_pt[P_PROJ], preclip = g_pt[P_PRECLIP];
 
+    g_in_between = 1;
+    g_phase = PH_SCENE;
     StateSwap(1);
+    PLap(P_ISWAPIN, &lap);
     SwitchBank(1);
     g_frame++;
     g_replay = 1;
@@ -3256,25 +4101,41 @@ static void RenderBetween(int k, int parts)
     ((void (__cdecl *)(void *, unsigned int))CLEAR_OT)(ot + OT_LIST, depth + 2);
     CamInterpolate(cam, k, parts);
     ((void (__cdecl *)(void *))SKY_DRAW)(cam);
+    PLap(P_ISKY, &lap);
     ((void (__cdecl *)(void *))WORLD_DRAW)(cam);
+    PLap(P_IWORLD, &lap);
     ((void (__cdecl *)(void *))EFFECTS_DRAW)(cam);
+    PLap(P_IFX, &lap);
     put_env(env);
     *(volatile int *)BUDGET = 6000;
     DrawOTag3D(ot + OT_LIST + depth * 4 + 4);
+    PLap(P_IDRAW, &lap);
     g_replay = 0;
     SwitchBank(0);
     StateSwap(0);
+    PLap(P_ISWAPOUT, &lap);
 
     /* the step's own 2D list, exactly as its own frame will draw it */
     put_env(cdb + CDB_2D_ENV);
     *(volatile int *)BUDGET = 6000;
+    g_phase = PH_2D;
     if (g_narrow2d)
         DrawOTag2D(cdb + CDB_2D_LIST);
     else
         ((void (__cdecl *)(void *))DRAW_OTAG)(cdb + CDB_2D_LIST);
+    PLap(P_I2D, &lap);
+    g_phase = PH_PRESENT;
     ((void (__cdecl *)(void))PRESENT_BATCH)();
+    PLap(P_IPRES, &lap);
     env[ENV_CLEAR] = clear3d;
     cdb[CDB_2D_ENV + ENV_CLEAR] = clear2d;
+    if (g_profile) {
+        g_pt[P_IPROJ] += g_pt[P_PROJ] - proj;
+        g_pt[P_IPRECLIP] += g_pt[P_PRECLIP] - preclip;
+    }
+    PEnd(P_IRENDER, began);
+    g_in_between = 0;
+    g_phase = PH_DECIDE;
 }
 
 /* The buffers where RenderBetween takes them to be, and nothing waiting in the renderer. */
@@ -3289,77 +4150,128 @@ static int BuffersAsExpected(void)
 }
 
 /* In place of the race frame's call to the limiter. The step's scene and HUD are built, the last step's frame is in
- * the back buffer; after the return the game shows the back buffer and draws the step's frame. */
+ * the back buffer; after the return the game shows the back buffer and draws the step's frame (see Pacing at the top).
+ */
 void __cdecl __attribute__((force_align_arg_pointer)) FrameWait(unsigned int arg)
 {
     static int logged = -1, lines;
     LARGE_INTEGER entered, now, after;
     LONGLONG step = g_freq.QuadPart / g_rate;
-    int count = 0, k, state;
+    double work, icost = 0.0, mcost = 0.0;
+    int count = 0, k, state, race;
 
+    PLap(P_GTAIL, &g_mark);
+    if (g_sampling)
+        SpikeStart();
+    g_phase = PH_LIMIT;
     QueryPerformanceCounter(&entered);
-    g_work = g_left ? (double)(entered.QuadPart - g_left) : 0.0;
-    if (g_work > 4.0 * step) {            /* back from the menus or a load: no poses carry over */
-        g_work = 0.0;
+    work = g_left ? (double)(entered.QuadPart - g_left) : 0.0;
+    if (work > 4.0 * step)               /* back from the menus or a load: no poses carry over */
         g_step += 2;
-    }
+    else if (work > 0.0)
+        RecentAdd(&g_mcost, work);
     ((void (__cdecl *)(unsigned int))FRAME_WAIT)(arg);
+    g_phase = PH_DECIDE;
 
-    state = *(volatile int *)GAME_STATE * 2 + InRace();
+    race = InRace();
+    state = *(volatile int *)GAME_STATE * 2 + race;
     if (state != logged && lines < 60) {
         lines++;
         logged = state;
         Log("Interpolation: game state %d, %s", state / 2, state & 1 ? "interpolating" : "frames at the step rate");
     }
-    {   /* TEMP diagnostic: why no intermediate frame (every 60th call, 200 lines) */
-        static int calls, dl;
-        if (++calls % 60 == 0 && dl < 200) {
+    QueryPerformanceCounter(&now);
+    {   /* TEMP: why steps go without an intermediate (counts over 120 steps) */
+        static int calls, why[7], dl;
+        int cut = CamCut(), buf = BuffersAsExpected();
+        why[0] += !g_planned; why[1] += g_steps != 1; why[2] += !race; why[3] += cut; why[4] += !buf;
+        if (g_planned && g_steps == 1 && race && !cut && buf) {
+            double lag = (double)(now.QuadPart - g_due);
+            why[5] += lag + RecentHigh(&g_icost) * g_decay + RecentHigh(&g_mcost) > step * 1.125;
+        }
+        if (++calls == 120 && dl < 300) {
             dl++;
-            const unsigned char *rb = (const unsigned char *)GetModuleHandleA("r_3dfx2.dll");
-            unsigned int bf = *(volatile unsigned int *)CUR_BUFFER;
-            Log("TEMP buf %u cdb %08X want %08X ot %08X want %08X depth %u max %u batch %u flip %p",
-                bf, *(volatile unsigned int *)CUR_CDB, CDB_FIRST + bf * CDB_SIZE, *(volatile unsigned int *)CAM_OT,
-                OT_FIRST + bf * OT_SIZE, *(volatile unsigned int *)OT_DEPTH, (OT_SIZE - OT_LIST) / 4 - 2,
-                rb ? *(const unsigned int *)(rb + R3_BATCH_N) : 99999u, *(void *volatile *)FLIP_PTR);
-            Log("TEMP interp planned %d steps %d inrace %d cut %d buffers %d work %.2f cost %.2f step %.2f",
-                g_planned, g_steps, InRace(), CamCut(), BuffersAsExpected(), g_work * 1000.0 / g_freq.QuadPart,
-                g_cost * 1000.0 / g_freq.QuadPart, (double)step * 1000.0 / g_freq.QuadPart);
+            Log("TEMP skip why of 120: notplanned %d steps %d notrace %d cut %d buffers %d budget %d",
+                why[0], why[1], why[2], why[3], why[4], why[5]);
+            calls = 0; memset(why, 0, sizeof why);
         }
     }
-    if (g_planned && g_steps == 1 && InRace() && !CamCut() && BuffersAsExpected()) {
-        QueryPerformanceCounter(&now);
-        for (count = g_parts - 1; count > 0 && g_work + count * g_cost >= (double)step; count--)
+    if (g_planned && g_steps == 1 && race && !CamCut() && BuffersAsExpected()) {
+        double lag = (double)(now.QuadPart - g_due);
+        icost = RecentHigh(&g_icost) * g_decay;
+        mcost = RecentHigh(&g_mcost);
+        /* as many as leave the next step at most an eighth of a step late */
+        for (count = g_parts - 1; count > 0 && lag + count * icost + mcost > step * 1.125; count--)
             ;
-        if (count && now.QuadPart - g_due >= step / (count + 1))
-            count = 0;                   /* late already */
+        if (g_profile) {
+            g_pv[V_LAG] = lag * 1000.0 / g_freq.QuadPart;
+            g_pv[V_IEST] = icost * 1000.0 / g_freq.QuadPart;
+            g_pv[V_MEST] = mcost * 1000.0 / g_freq.QuadPart;
+        }
     }
+    g_step_race = race;                  /* sampler: of the step that runs from the limiter to its next call */
+    g_step_skipped = race && g_parts > 1 && !count;
     if (count) {
         void (__cdecl *const flip)(void) = *(void (__cdecl **)(void))FLIP_PTR;
-        unsigned long long began = PStart(), waited;
+        unsigned long long began = PStart(), part;
+        LONGLONG end = g_due + step, shown, first;
+        part = PStart();
+        g_phase = PH_FLIP;
         flip();                          /* the last step's frame, when it would have been shown */
+        g_phase = PH_DECIDE;
+        PEnd(P_IFLIP, part);
+        QueryPerformanceCounter(&now);
+        first = shown = now.QuadPart;
+        Presented(shown);
+        if (g_decay < 0.9)
+            g_icost.n = g_icost.at = 0;  /* a try after a long pause: the old costs do not count */
+        g_decay = 1.0;
         for (k = 1; k <= count; k++) {
-            double took;
+            LONGLONG slot, latest, soonest;
             QueryPerformanceCounter(&now);
             RenderBetween(k, count + 1);
             QueryPerformanceCounter(&after);
-            took = (double)(after.QuadPart - now.QuadPart);
-            if (took > (double)step)     /* one hitch does not stop interpolation for long */
-                took = (double)step;
-            g_cost = took > g_cost ? took : g_cost + (took - g_cost) / 8.0;     /* up at once, down slowly */
+            RecentAdd(&g_icost, (double)(after.QuadPart - now.QuadPart));
             PCount(C_INTER);
-            waited = PStart();
-            WaitUntil(g_due + k * step / (count + 1));
-            PEnd(P_WAIT, waited);
-            if (k < count)
+            /* evenly between the frame shown and the next step's; earlier if the game's work needs the time, but no
+             * closer to the frame before than 3/4 of the spacing */
+            slot = first + (end - first) * k / (count + 1);
+            latest = end - (LONGLONG)(mcost + (count - k) * icost);
+            soonest = shown + step * 3 / (4 * (count + 1));
+            if (slot > latest) slot = latest;
+            if (slot < soonest) slot = soonest;
+            if (after.QuadPart > slot + g_freq.QuadPart / 2000)
+                PCount(C_LATE);
+            part = PStart();
+            WaitUntil(slot);             /* a late one is shown at once */
+            PEnd(P_WAIT, part);
+            if (k < count) {
+                part = PStart();
+                g_phase = PH_FLIP;
                 flip();                  /* the game shows the last one */
+                g_phase = PH_DECIDE;
+                PEnd(P_IFLIP, part);
+            }
+            QueryPerformanceCounter(&now);
+            shown = now.QuadPart;
+            Presented(shown);
+            if (g_profile && k == 1)
+                g_pv[V_SLOT] = (shown - g_due) * 1000.0 / g_freq.QuadPart;
         }
         PEnd(P_INTER, began);
-    } else
-        g_cost *= 0.99;                  /* a slow spell passes: try again */
+    } else {
+        if (race && g_parts > 1) {
+            g_decay *= 0.99;             /* a slow spell passes: try again */
+            PCount(C_SKIP);
+        }
+        Presented(now.QuadPart);         /* the game's flip, right after the return */
+    }
     g_step++;
     g_planned = 0;
     QueryPerformanceCounter(&now);
     g_left = now.QuadPart;
+    g_mark = PStart();
+    g_phase = PH_FLIP;                   /* the game's flip follows, then it draws the step's frame */
 }
 
 /* The sounds the world drawing starts and stops (from the cars' positions): not again in intermediate frames. */
@@ -4107,7 +5019,12 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         QueryPerformanceFrequency(&g_freq);
         timeBeginPeriod(1);
         ReadIni();
-        g_profile = GetPrivateProfileIntA("BuggyTweaks", "Profile", 0, g_ini) != 0;       /* TEMP */
+        g_profile = (int)GetPrivateProfileIntA("BuggyTweaks", "Profile", 0, g_ini);       /* TEMP */
+        if (g_profile == 3) {                                                             /* TEMP */
+            g_profile = 1;
+            g_sampling = 1;
+            g_self_base = (unsigned int)(UINT_PTR)inst;
+        }
         g_diag = GetPrivateProfileIntA("BuggyTweaks", "Diagnostics", 0, g_ini) != 0;      /* TEMP */
         g_zskip = Wanted("DepthSkip");
         limiter = GetPrivateProfileIntA("BuggyTweaks", "OriginalSpeed", 0, g_ini) ? 0 : PatchLimiter();   /* TEMP test */
@@ -4310,10 +5227,17 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         }
         if (g_profile)
             Log("TEMP profile: a line per frame over %.1f ms and a summary per second", PROF_SLOW_MS);
+        if (g_sampling)
+            Log("TEMP sampler: a block per step busy over %.1f ms or without its intermediate frame, totals every 10 s; "
+                "BuggyTweaks.asi loaded at %08x", SPIKE_BUSY_MS, g_self_base);
         if (PatchWorker())
             Log("Start-up: worker thread suspended only after its start-up (no hang)");
         else
             Log("Worker thread code not as expected: left as it is");
+        if (PatchMixer())
+            Log("CD volume: repeated mixer settings left out");
+        else
+            Log("CD volume call not as expected: left as it is");
         if (!PatchMessageBox())
             Log("MessageBoxA import not as expected: message boxes not logged");
         if (PatchExit())
