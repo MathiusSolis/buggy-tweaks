@@ -164,7 +164,15 @@
  * Renderer state. The renderer sets colour, alpha and blend modes and the texture again for every polygon of the
  * batch, and each of those calls costs in dgVoodoo; a call that would set what is set already is left out (with the
  * depth buffer's hooks), each of the three calls of a mode change on its own. Waiting depth draws are drawn without the
- * colour combine and blend calls (no colour is written).
+ * blend calls (no colour is written; the colour combine only when the chroma key's input changes).
+ *
+ * Sorting by texture (INI SortByTexture, with the depth buffer's hooks). Each change of texture or mode ends dgVoodoo's
+ * batch, so the renderer's batch loop is replaced: polygons of the same state are drawn one after another. The batch is
+ * cut into runs of one state; a polygon joins the latest earlier run of its state instead of starting a new one only if
+ * moving it before every polygon drawn since cannot change a pixel: the two share no area on screen, or both are in the
+ * depth buffer and the nearer one is fully opaque and everywhere nearer by more than DEPTH_TOLERANCE (the farther one
+ * then fails against it or is drawn over, whichever comes first). Everything else that overlaps (semi-transparent,
+ * coplanar, drawn without depth, HUD) keeps the game's order. The look back is bounded (SORT_RUNS, SORT_CHECKS).
  *
  * Interpolation (INI FrameRate). The logic stays at LogicRate steps per second with one frame of the game's own per step;
  * between two of those, FrameRate / LogicRate - 1 more frames are rendered for real, with the camera and the cars
@@ -192,7 +200,7 @@
 #include <x86intrin.h>
 #include <emmintrin.h>
 
-#define VERSION "0.11.6"
+#define VERSION "0.11.7"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -258,20 +266,21 @@ static void TLog(const char *fmt, ...)
 #define PROF_SLOW_MS  17.5
 enum { P_DRAW3D, P_WALK, P_PRECLIP, P_NEAR, P_SCREEN, P_OWN, P_FINISH, P_PROJ, P_RECORD, P_SUB, P_FINE, P_CAM, P_CARS,
        P_BATCH, P_ZPLAN, P_ZPASS, P_ZCLEAR, P_INTER, P_STATE, P_WAIT, P_SAVE, P_IFLIP, P_IRENDER, P_ISWAPIN, P_ISKY,
-       P_IWORLD, P_IFX, P_IDRAW, P_I2D, P_IPRES, P_ISWAPOUT, P_IPROJ, P_IPRECLIP, P_GHEAD, P_GBUILD, P_GTAIL, P_N };
+       P_IWORLD, P_IFX, P_IDRAW, P_I2D, P_IPRES, P_ISWAPOUT, P_IPROJ, P_IPRECLIP, P_GHEAD, P_GBUILD, P_GTAIL, P_SORT,
+       P_N };
 /* milliseconds taken from the performance counter (pacing, see FrameWait), printed after the sections */
 enum { V_LAG, V_SLOT, V_IEST, V_MEST, V_GAP, V_N };
 enum { C_POLYS, C_PROJ, C_NEAR, C_SCREEN, C_CELLS, C_ZDRAW, C_ZWRITE, C_ZSKIP, C_ZFLUSH, C_INTER, C_SKIP, C_LATE,
-       C_LONG, C_GLDRAW, C_GLTEX, C_GLMODE, C_GLSTATE, C_N };
+       C_LONG, C_GLDRAW, C_GLTEX, C_GLMODE, C_GLSTATE, C_TEXIN, C_N };
 static const char *const g_pname[P_N + V_N] = {"draw3d", "walk", "preclip", "near", "screen", "own", "finish", "proj",
                                          "record", "sub", "fine", "cam", "cars", "batch", "zplan", "zpass", "zclear",
                                          "inter", "state", "wait", "save", "iflip", "irender", "iswapin",
                                          "isky", "iworld", "ifx", "idraw", "i2d", "ipresent", "iswapout", "iproj",
                                          "ipreclip", "ghead",
-                                         "gbuild", "gtail", "lag", "slot", "iest", "mest", "gap"};
+                                         "gbuild", "gtail", "sort", "lag", "slot", "iest", "mest", "gap"};
 static const char *const g_cname[C_N] = {"polys", "proj", "near", "screen", "cells", "ztest", "zwrite", "zskip",
                                          "zflush", "extra", "skip", "late", "long",
-                                         "gldraw", "gltex", "glmode", "glstate"};
+                                         "gldraw", "gltex", "glmode", "glstate", "texin"};
 static int g_profile;
 static unsigned long long g_pt[P_N];
 static unsigned int g_pc[C_N];
@@ -2780,9 +2789,12 @@ static void DepthState(int func, int mask)
 typedef struct { float x0, y0, x1, y1, lo, hi; } ZBox;
 static int g_zskip;                     /* INI DepthSkip */
 static int g_zplanned;                  /* g_zdue is this batch's */
-static unsigned short g_zdue[R3_MAX_POLYS];       /* the first polygon that needs polygon i's depth written */
+static unsigned short g_zdue[R3_MAX_POLYS];       /* the first drawing position that needs polygon i's depth written */
+static unsigned short g_order[R3_MAX_POLYS];      /* the polygon drawn at each position (see Sorting by texture) */
+static int g_sorted;                              /* the batch is drawn in g_order, and g_zbox holds its boxes */
+static unsigned int g_drawpos;                    /* the position being drawn, while g_sorted */
 static ZBox g_zbox[R3_MAX_POLYS];
-/* Each tile: a bit per later polygon filed in it, its farthest depth, and the lowest word of the bits set up so far
+/* Each tile: a bit per later drawing position filed in it, its farthest depth, and the lowest word of the bits set up so far
  * (the words are cleared as the batch reaches down to them, so that nothing is cleared for empty tiles) */
 static unsigned int g_zbits[ZT_H * ZT_W][ZT_WORDS];
 static int g_zlow[ZT_H * ZT_W];
@@ -2839,15 +2851,15 @@ static int ZTile(float v, int count)
     return t < 0 ? 0 : t >= count ? count - 1 : t;
 }
 
-/* The first polygon after i that could be rejected by it, or ZT_NEVER: the tiles of i's box give the later polygons
- * that share one, each looked at once, in drawing order. */
-static int DepthDue(const unsigned char *batch, int i, int n, int top, int tx0, int ty0, int tx1, int ty1)
+/* The first position after p whose polygon could be rejected by the one at p, or ZT_NEVER: the tiles of its box give
+ * the later ones that share one, each looked at once, in drawing order. */
+static int DepthDue(const unsigned char *batch, int p, int n, int top, int tx0, int ty0, int tx1, int ty1)
 {
     static const unsigned int *bits[ZT_H * ZT_W];
     static int low[ZT_H * ZT_W];
-    const unsigned char *v = batch + i * R3_STRIDE + 4;
-    const ZBox *b = &g_zbox[i];
-    int x, y, k, t, w, first = (i + 1) >> 5, lowest = top + 1;
+    const unsigned char *v = batch + g_order[p] * R3_STRIDE + 4;
+    const ZBox *b = &g_zbox[g_order[p]];
+    int x, y, k, t, w, first = (p + 1) >> 5, lowest = top + 1;
     for (t = 0, y = ty0; y <= ty1; y++)
         for (x = tx0; x <= tx1; x++) {
             int at = y * ZT_W + x;
@@ -2864,54 +2876,67 @@ static int DepthDue(const unsigned char *batch, int i, int n, int top, int tx0, 
         for (k = 0; k < t; k++)
             if (low[k] <= w)
                 m |= bits[k][w];
-        if (w == (i + 1) >> 5)
-            m &= ~0u << ((i + 1) & 31);
+        if (w == (p + 1) >> 5)
+            m &= ~0u << ((p + 1) & 31);
         for (; m; m &= m - 1) {
-            int j = w * 32 + __builtin_ctz(m);
+            int q = w * 32 + __builtin_ctz(m), j = g_order[q];
             const ZBox *o = &g_zbox[j];
             if (ZT_HIDES(b->hi, o->lo) && b->x0 < o->x1 && o->x0 < b->x1 && b->y0 < o->y1 && o->y0 < b->y1 &&
                 (n < 3 || g_zn[j] < 3 || !Apart(v, n, batch + j * R3_STRIDE + 4, g_zn[j])))
-                return j;
+                return q;
         }
     }
     return ZT_NEVER;
 }
 
+/* A polygon's box on screen and, with ooz, its depth range. */
+static void Box(const unsigned char *v, const float *ooz, int n, ZBox *b)
+{
+    int k;
+    b->x0 = b->y0 = b->lo = 1e30f;
+    b->x1 = b->y1 = b->hi = -1e30f;
+    for (k = 0; k < n; k++) {
+        float px = *(const float *)(v + k * R3_VSTRIDE) - R3_BIAS;
+        float py = *(const float *)(v + k * R3_VSTRIDE + 4) - R3_BIAS;
+        if (px < b->x0) b->x0 = px;
+        if (px > b->x1) b->x1 = px;
+        if (py < b->y0) b->y0 = py;
+        if (py > b->y1) b->y1 = py;
+        if (ooz) {
+            if (ooz[k] < b->lo) b->lo = ooz[k];
+            if (ooz[k] > b->hi) b->hi = ooz[k];
+        }
+    }
+    if (n < 3) {                                 /* a line covers pixels though its box has no area */
+        b->x0 -= 2.0f; b->y0 -= 2.0f; b->x1 += 2.0f; b->y1 += 2.0f;
+    }
+}
+
 static void DepthPlan(const unsigned char *batch, const int *abr, unsigned int count)
 {
-    int i, k, x, y, top = count ? (int)(count - 1) >> 5 : 0;
+    int i, p, x, y, top = count ? (int)(count - 1) >> 5 : 0;
     for (i = 0; i < ZT_H * ZT_W; i++) {
         g_zlow[i] = top + 1;
         g_ztlo[i] = 1e30f;
     }
-    for (i = (int)count - 1; i >= 0; i--) {
+    if (!g_sorted)
+        for (i = 0; i < (int)count; i++)
+            g_order[i] = (unsigned short)i;
+    for (p = (int)count - 1; p >= 0; p--) {
+        i = g_order[p];
         const unsigned char *v = batch + i * R3_STRIDE + 4;
-        int n = g_zn[i], tx0, ty0, tx1, ty1, word = i >> 5;
-        unsigned int bit = 1u << (i & 31);
+        int n = g_zn[i], tx0, ty0, tx1, ty1, word = p >> 5;
+        unsigned int bit = 1u << (p & 31);
         ZBox *b = &g_zbox[i];
         g_zdue[i] = ZT_NEVER;
         if (!n)
             continue;
-        b->x0 = b->y0 = b->lo = 1e30f;
-        b->x1 = b->y1 = b->hi = -1e30f;
-        for (k = 0; k < n; k++) {
-            float px = *(const float *)(v + k * R3_VSTRIDE) - R3_BIAS;
-            float py = *(const float *)(v + k * R3_VSTRIDE + 4) - R3_BIAS;
-            float z = g_ooz[i][k];
-            if (px < b->x0) b->x0 = px;
-            if (px > b->x1) b->x1 = px;
-            if (py < b->y0) b->y0 = py;
-            if (py > b->y1) b->y1 = py;
-            if (z < b->lo) b->lo = z;
-            if (z > b->hi) b->hi = z;
-        }
-        if (n < 3) {                                 /* a line covers pixels though its box has no area */
-            b->x0 -= 2.0f; b->y0 -= 2.0f; b->x1 += 2.0f; b->y1 += 2.0f;
-        }
+        if (!g_sorted)
+            Box(v, g_ooz[i], n, b);
         tx0 = ZTile(b->x0, ZT_W); tx1 = ZTile(b->x1, ZT_W);
         ty0 = ZTile(b->y0, ZT_H); ty1 = ZTile(b->y1, ZT_H);
         if (!abr[i] && !(*(const float *)(v + GV_A) < 254.0f))           /* opaque: who needs its depth first? */
-            g_zdue[i] = (unsigned short)DepthDue(batch, i, n, top, tx0, ty0, tx1, ty1);
+            g_zdue[i] = (unsigned short)DepthDue(batch, p, n, top, tx0, ty0, tx1, ty1);
         for (y = ty0; y <= ty1; y++)
             for (x = tx0; x <= tx1; x++) {
                 int at = y * ZT_W + x;
@@ -2952,8 +2977,9 @@ static unsigned int g_npend;
 static int g_zfirst;                /* the first polygon that needs one of them */
 
 /* The mode function's three Glide calls, each left out when it would set what is set: most mode changes change only
- * one or two of them. While only depth is drawn, colour combine and blend are not set at all (they cannot change the
- * depth test or the alpha test). */
+ * one or two of them. While only depth is drawn, the blend function is not set (it cannot change the depth test or the
+ * alpha test), and the colour combine only when its input changes (texture or vertex colour): the chroma key works on
+ * that input, so a textured polygon's depth drawn with the untextured combine would write its transparent texels. */
 static int g_cc[5], g_ac[5], g_bf[4];
 static int g_have;                  /* bit per function: the above was set in this batch */
 static int g_depthonly;
@@ -2975,7 +3001,7 @@ static int Unchanged(int *held, int bit, const int *now, int n)
 static void __stdcall __attribute__((force_align_arg_pointer)) ColorCombine(int a, int b, int c, int d, int e)
 {
     int now[5] = {a, b, c, d, e};
-    if (g_depthonly || Unchanged(g_cc, 1, now, 5))
+    if ((g_depthonly && (g_have & 1) && g_cc[3] == d) || Unchanged(g_cc, 1, now, 5))
         return;
     PCount(C_GLMODE);
     g_real_cc(a, b, c, d, e);
@@ -3078,25 +3104,30 @@ static void DepthFlush(void)
 {
     unsigned long long began = PStart();
     unsigned int k;
-    int phase = Phase(PH_ZPASS);
+    int pass, textured, phase = Phase(PH_ZPASS);
     PCount(C_ZFLUSH);
     DepthState(GR_GEQUAL, 1);
     GR(Gr2, R3_GR_COLORMASK)(0, 0);
     GR(Gr1, R3_GR_ALPHATEST)(GR_GREATER);                    /* invisible texels write no depth */
     g_depthonly = 1;
-    for (k = 0; k < g_npend; k++) {
-        unsigned int at = g_zpend[k];
-        unsigned char *v = g_r3 + R3_BATCH + at * R3_STRIDE + 4;
-        ApplyState(&g_pstate[at]);
-        SetOoz(v, g_ooz[at], g_zn[at], 1.0f);
-        DrawBatch(v, g_zn[at], g_zn[at] == 2);
-    }
+    /* depth keeps the nearest, so any order: those for the combine input that is set first, to change it once at most */
+    textured = g_set_mode && g_set.textured;
+    for (pass = 0; pass < 2; pass++, textured = !textured)
+        for (k = 0; k < g_npend; k++) {
+            unsigned int at = g_zpend[k];
+            unsigned char *v = g_r3 + R3_BATCH + at * R3_STRIDE + 4;
+            if (g_pstate[at].textured != textured)
+                continue;
+            ApplyState(&g_pstate[at]);
+            SetOoz(v, g_ooz[at], g_zn[at], 1.0f);
+            DrawBatch(v, g_zn[at], g_zn[at] == 2);
+        }
     g_depthonly = 0;
     GR(Gr1, R3_GR_ALPHATEST)(GR_ALWAYS);
     GR(Gr2, R3_GR_COLORMASK)(1, 0);
     if (g_profile)
         g_pc[C_GLSTATE] += 4;                                /* colour mask and alpha test, off and back */
-    g_set_mode = 0;                                          /* colour combine and blend were not followed */
+    g_set_mode = 0;                                          /* the blend function was not followed */
     ApplyState(&g_want);                                     /* the polygon about to be drawn */
     g_npend = 0;
     g_zfirst = ZT_NEVER;
@@ -3134,7 +3165,7 @@ static void DrawWithDepth(unsigned char *v, int n, int line)
         DrawBatch(v, n, line);
         return;
     }
-    if (g_npend && (int)at >= g_zfirst)
+    if (g_npend && (int)(g_sorted ? g_drawpos : at) >= g_zfirst)
         DepthFlush();
     PCount(C_ZDRAW);
     SetOoz(v, g_ooz[at], n, DEPTH_TOLERANCE);
@@ -3177,6 +3208,154 @@ void __stdcall __attribute__((force_align_arg_pointer)) DepthLine(unsigned char 
     DrawWithDepth(a, 2, 1);
 }
 
+/* Sorting by texture (see the top). */
+#define SORT_RUNS     24                /* runs looked back over */
+#define SORT_CHECKS   96                /* polygons looked at for one move */
+#define SORT_KEYS     1024              /* slots of the latest run of each state */
+#define SORT_DEPTH    1                 /* polygon flags: in the depth buffer */
+#define SORT_OPAQUE   2                 /* and fully opaque there */
+/* a polygon nearer than another by this much everywhere wins in either order (see DrawWithDepth and ZT_HIDES) */
+#define SORT_CLEARS(near_lo, far_hi) ((near_lo) > (far_hi) * DEPTH_TOLERANCE * 1.002f + 1.0f)
+#define R3_BATCH_TEX  (R3_BATCH_ABR + R3_MAX_POLYS * 4)  /* int32 per polygon: texture, R3_UNTEXTURED none */
+#define R3_TEXTURES   0x5AF13Cu     /* 32 bytes per texture: address, tmu, GrTexInfo */
+#define R3_UNTEXTURED 0x63
+
+typedef struct { unsigned int key; unsigned short head, tail; ZBox box; } Run;
+static int g_sort;                              /* INI SortByTexture */
+static unsigned char g_sflag[R3_MAX_POLYS], g_sn[R3_MAX_POLYS];
+static unsigned short g_snext[R3_MAX_POLYS];      /* the next polygon of its run */
+static Run g_run[R3_MAX_POLYS];
+
+static inline int BoxesApart(const ZBox *a, const ZBox *b)
+{
+    return a->x1 <= b->x0 || b->x1 <= a->x0 || a->y1 <= b->y0 || b->y1 <= a->y0;
+}
+
+/* 1 if drawing polygon i before polygon j, which the game draws first, gives the same pixels */
+static int Commutes(const unsigned char *batch, int i, int j)
+{
+    const ZBox *a = &g_zbox[i], *b = &g_zbox[j];
+    if (BoxesApart(a, b))
+        return 1;
+    if (g_sflag[i] & g_sflag[j] & SORT_DEPTH) {
+        if ((g_sflag[i] & SORT_OPAQUE) && SORT_CLEARS(a->lo, b->hi))
+            return 1;
+        if ((g_sflag[j] & SORT_OPAQUE) && SORT_CLEARS(b->lo, a->hi))
+            return 1;
+    }
+    return g_sn[i] >= 3 && g_sn[j] >= 3 &&
+           Apart(batch + i * R3_STRIDE + 4, g_sn[i], batch + j * R3_STRIDE + 4, g_sn[j]);
+}
+
+/* 1 if polygon i can move before every polygon of the runs after "run" */
+static int MayJoin(const unsigned char *batch, int i, int run, int runs)
+{
+    int r, j, checks = SORT_CHECKS;
+    if (runs - 1 - run > SORT_RUNS)
+        return 0;
+    for (r = runs - 1; r > run; r--) {
+        if (BoxesApart(&g_zbox[i], &g_run[r].box))
+            continue;
+        for (j = g_run[r].head; j != 0xFFFF; j = g_snext[j])
+            if (--checks < 0 || !Commutes(batch, i, j))
+                return 0;
+    }
+    return 1;
+}
+
+/* The order the batch is drawn in: g_order. */
+static void SortBatch(const unsigned char *batch, const int *abr, const int *tex, int count)
+{
+    static unsigned short last[SORT_KEYS];       /* the latest run of each slot's state (checked, never cleared) */
+    int i, k, r, runs = 0, pos = 0;
+    int held = -1;
+    for (i = 0; i < count; i++) {
+        const unsigned char *poly = batch + i * R3_STRIDE, *v = poly + 4;
+        int n = *(const short *)poly, flags = 0;
+        unsigned int key, slot;
+        ZBox *b = &g_zbox[i];
+        Run *run;
+        if (g_zany && g_zn[i] && g_zn[i] == n)
+            flags = SORT_DEPTH;
+        else
+            g_zn[i] = 0;                        /* drawn without depth either way */
+        if (n >= 1 && n <= BATCH_VERTS) {
+            Box(v, flags ? g_ooz[i] : NULL, n, b);
+        } else {                                /* not expected: nothing moves across it */
+            b->x0 = b->y0 = -1e30f;
+            b->x1 = b->y1 = 1e30f;
+            n = 0;
+        }
+        if (flags && !abr[i]) {
+            for (k = 0; k < n && *(const float *)(v + k * R3_VSTRIDE + GV_A) >= 255.0f; k++)
+                ;
+            if (k == n)
+                flags |= SORT_OPAQUE;
+        }
+        g_sflag[i] = (unsigned char)flags;
+        g_sn[i] = (unsigned char)n;
+        g_snext[i] = 0xFFFF;
+        key = (unsigned int)tex[i] << 3 | (abr[i] & 3) << 1 | (flags & SORT_DEPTH);
+        if (g_profile && tex[i] != R3_UNTEXTURED && tex[i] != held) {
+            held = tex[i];
+            g_pc[C_TEXIN]++;                    /* texture changes of the game's order */
+        }
+        slot = key & (SORT_KEYS - 1);
+        r = last[slot];
+        if (r < runs && g_run[r].key == key && (r == runs - 1 || MayJoin(batch, i, r, runs))) {
+            run = &g_run[r];
+            g_snext[run->tail] = (unsigned short)i;
+            run->tail = (unsigned short)i;
+            if (b->x0 < run->box.x0) run->box.x0 = b->x0;
+            if (b->y0 < run->box.y0) run->box.y0 = b->y0;
+            if (b->x1 > run->box.x1) run->box.x1 = b->x1;
+            if (b->y1 > run->box.y1) run->box.y1 = b->y1;
+        } else {
+            last[slot] = (unsigned short)runs;
+            run = &g_run[runs++];
+            run->key = key;
+            run->head = run->tail = (unsigned short)i;
+            run->box = *b;
+        }
+    }
+    for (r = 0; r < runs; r++)
+        for (i = g_run[r].head; i != 0xFFFF; i = g_snext[i])
+            g_order[pos++] = (unsigned short)i;
+}
+
+/* In place of the renderer's batch loop (0x5037..0x50B0): the same calls, through the state hooks, in the sorted order.
+ * Returns what the loop summed: the vertices. */
+int __cdecl __attribute__((force_align_arg_pointer)) SortedBatch(void)
+{
+    unsigned char *batch = g_r3 + R3_BATCH;
+    const int *abr = (const int *)(g_r3 + R3_BATCH_ABR), *tex = (const int *)(g_r3 + R3_BATCH_TEX);
+    int count = *(int *)(g_r3 + R3_BATCH_N), p, sum = 0;
+    if (count <= 0)
+        return 0;
+    g_sorted = g_sort && count <= R3_MAX_POLYS;
+    if (g_sorted) {
+        unsigned long long began = PStart();
+        SortBatch(batch, abr, tex, count);
+        PEnd(P_SORT, began);
+    }
+    for (p = 0; p < count; p++) {
+        int i = g_sorted ? g_order[p] : p;
+        unsigned char *poly = batch + i * R3_STRIDE, *v = poly + 4;
+        int n = *(short *)poly;
+        g_drawpos = (unsigned int)p;
+        if (tex[i] == R3_UNTEXTURED) {
+            BatchMode(abr[i], 0);
+        } else {
+            const unsigned int *t = (const unsigned int *)(g_r3 + R3_TEXTURES + tex[i] * 32);
+            BatchMode(abr[i], 1);
+            BatchTexture((int)t[1], t[0], 3, (void *)(t + 2));
+        }
+        DrawWithDepth(v, n, n == 2);
+        sum += n;
+    }
+    return sum;
+}
+
 /* In place of the store that empties the batch once it is drawn. */
 void __cdecl __attribute__((force_align_arg_pointer)) DepthEnd(void)
 {
@@ -3213,8 +3392,24 @@ static int PatchCall(unsigned char *at, const void *to, int len)
     return 1;
 }
 
+/* The batch loop from its first instruction on: the vertex sum where the loop leaves it, then on to the reset. */
+static int HookLoop(unsigned char *at)
+{
+    unsigned char code[11] = {0xE8, 0, 0, 0, 0, 0x89, 0x44, 0x24, 0x10, 0xEB, 0};
+    int rel = (int)((UINT_PTR)SortedBatch - ((UINT_PTR)at + 5));
+    DWORD old;
+    if (!VirtualProtect(at, sizeof code, PAGE_EXECUTE_READWRITE, &old))
+        return 0;
+    memcpy(code + 1, &rel, 4);
+    code[10] = (unsigned char)(0x50B2 - (0x502D + sizeof code));
+    memcpy(at, code, sizeof code);
+    VirtualProtect(at, sizeof code, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, sizeof code);
+    return 1;
+}
+
 /* The six untextured clip calls, the ten x clip calls and RenderScene's two draws, three state calls and batch reset.
- * All or nothing. */
+ * All or nothing. With SortByTexture the loop around the draws and state calls is replaced too. */
 static int HookDepth(unsigned char *b)
 {
     static const unsigned int clipy[6] = {0x27AF, 0x2B04, 0x2DAC, 0x3EAF, 0x4204, 0x456C};
@@ -3259,7 +3454,18 @@ static int HookDepth(unsigned char *b)
     for (i = 0; i < 2; i++)
         if (!HookCall(base + mode[i], base + R3_SET_MODE, (const void *)BatchMode))
             return 0;
-    return PatchCall(line, (const void *)DepthLine, 6) && PatchCall(poly, (const void *)DepthPolygon, 6);
+    if (!PatchCall(line, (const void *)DepthLine, 6) || !PatchCall(poly, (const void *)DepthPolygon, 6))
+        return 0;
+    if (g_sort) {
+        /* mov ebx, batch; mov esi, blend modes; mov ebp, [esi + textures] */
+        static const unsigned char movs[] = {0xBB, 0xBE, 0x8B, 0xAE};
+        if (b[0x502D] != movs[0] || *(unsigned int *)(b + 0x502E) != base + R3_BATCH + 4 || b[0x5032] != movs[1] ||
+            *(unsigned int *)(b + 0x5033) != base + R3_BATCH_ABR || b[0x5037] != movs[2] || b[0x5038] != movs[3] ||
+            *(unsigned int *)(b + 0x5039) != R3_BATCH_TEX - R3_BATCH_ABR || b[0x5061] != 0x8D ||
+            *(unsigned int *)(b + 0x5069) != base + R3_TEXTURES || !HookLoop(b + 0x502D))
+            Log("Sorting by texture: r_3dfx2.dll not as expected, the game's order as before");
+    }
+    return 1;
 }
 
 /* In place of the renderer's UV shrink: a polygon holding u * W, v * W is inset already, and only the clipped
@@ -5217,6 +5423,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         }
         g_diag = GetPrivateProfileIntA("BuggyTweaks", "Diagnostics", 0, g_ini) != 0;      /* TEMP */
         g_zskip = Wanted("DepthSkip");
+        g_sort = Wanted("SortByTexture");
         limiter = GetPrivateProfileIntA("BuggyTweaks", "OriginalSpeed", 0, g_ini) ? 0 : PatchLimiter();   /* TEMP test */
         if (!limiter && GetPrivateProfileIntA("BuggyTweaks", "OriginalSpeed", 0, g_ini))
             Log("TEMP test: the game's own frame limiter (original speed)");
