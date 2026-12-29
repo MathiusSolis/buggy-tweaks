@@ -190,7 +190,17 @@
  * step's logic and builds its scene, and waits until 16.7. An intermediate frame is left out only when what is late
  * already, plus its usual cost, plus the game's own usual work, would make the next step more than an eighth of a step
  * late (the 75th percentile of the last 32, so one hitch does not count). It is shown late rather than dropped, and
- * earlier than the middle when the game's work needs the time after it. */
+ * earlier than the middle when the game's work needs the time after it.
+ *
+ * Render thread (INI RenderThread). dgVoodoo2 does the work of every Glide call on the thread that makes it, the
+ * game's only thread. With RenderThread = 2 the renderer's Glide function pointers (the mod's own calls go through
+ * them too) lead to proxies that write each call, with a copy of what it points to (vertices, texture information and
+ * texels), into a ring; a second thread makes the calls in the same order. Buffer swaps are queued like the rest, so
+ * the pacing above is kept; the game's thread waits only while more than one frame is queued, while the ring is full,
+ * or for a call that answers (the Glide state, the screen copy), and it lets sent window messages through meanwhile.
+ * grSstWinOpen, grSstWinClose and grSstControl stay on the game's thread (the window is its), after the queue is
+ * empty. Before the renderer shuts Glide down, and before the process ends, the queue is emptied too. 1 makes each
+ * call at once from the same record (to check the copies), 0 leaves the renderer's pointers as they are. */
 #include <windows.h>
 #include <tlhelp32.h>
 #include <stdio.h>
@@ -200,7 +210,7 @@
 #include <x86intrin.h>
 #include <emmintrin.h>
 
-#define VERSION "0.11.7"
+#define VERSION "0.12.0"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -267,20 +277,23 @@ static void TLog(const char *fmt, ...)
 enum { P_DRAW3D, P_WALK, P_PRECLIP, P_NEAR, P_SCREEN, P_OWN, P_FINISH, P_PROJ, P_RECORD, P_SUB, P_FINE, P_CAM, P_CARS,
        P_BATCH, P_ZPLAN, P_ZPASS, P_ZCLEAR, P_INTER, P_STATE, P_WAIT, P_SAVE, P_IFLIP, P_IRENDER, P_ISWAPIN, P_ISKY,
        P_IWORLD, P_IFX, P_IDRAW, P_I2D, P_IPRES, P_ISWAPOUT, P_IPROJ, P_IPRECLIP, P_GHEAD, P_GBUILD, P_GTAIL, P_SORT,
-       P_N };
+       /* render thread: recording and the two waits (game thread), its calls and swaps (render thread) */
+       P_QREC, P_QSYNC, P_QFULL, P_QPACE, P_RRUN, P_RSWAP, P_N };
 /* milliseconds taken from the performance counter (pacing, see FrameWait), printed after the sections */
-enum { V_LAG, V_SLOT, V_IEST, V_MEST, V_GAP, V_N };
+enum { V_LAG, V_SLOT, V_IEST, V_MEST, V_GAP, V_QKB, V_QFRAMES, V_RGAP, V_N };
 enum { C_POLYS, C_PROJ, C_NEAR, C_SCREEN, C_CELLS, C_ZDRAW, C_ZWRITE, C_ZSKIP, C_ZFLUSH, C_INTER, C_SKIP, C_LATE,
-       C_LONG, C_GLDRAW, C_GLTEX, C_GLMODE, C_GLSTATE, C_TEXIN, C_N };
+       C_LONG, C_GLDRAW, C_GLTEX, C_GLMODE, C_GLSTATE, C_TEXIN, C_QCALLS, C_QSYNC, C_QPACE, C_N };
 static const char *const g_pname[P_N + V_N] = {"draw3d", "walk", "preclip", "near", "screen", "own", "finish", "proj",
                                          "record", "sub", "fine", "cam", "cars", "batch", "zplan", "zpass", "zclear",
                                          "inter", "state", "wait", "save", "iflip", "irender", "iswapin",
                                          "isky", "iworld", "ifx", "idraw", "i2d", "ipresent", "iswapout", "iproj",
                                          "ipreclip", "ghead",
-                                         "gbuild", "gtail", "sort", "lag", "slot", "iest", "mest", "gap"};
+                                         "gbuild", "gtail", "sort", "qrec", "qsync", "qfull", "qpace", "rrun", "rswap",
+                                         "lag", "slot", "iest", "mest", "gap", "qkb", "qframes", "rgap"};
 static const char *const g_cname[C_N] = {"polys", "proj", "near", "screen", "cells", "ztest", "zwrite", "zskip",
                                          "zflush", "extra", "skip", "late", "long",
-                                         "gldraw", "gltex", "glmode", "glstate", "texin"};
+                                         "gldraw", "gltex", "glmode", "glstate", "texin", "qcalls", "qsync",
+                                         "qpaced"};
 static int g_profile;
 static unsigned long long g_pt[P_N];
 static unsigned int g_pc[C_N];
@@ -822,6 +835,645 @@ static void SpikeStop(void)
     SpikeRun();
 }
 
+/* Render thread (INI RenderThread, see the top). */
+#define RT_RING       (16u << 20)          /* a power of two; a race frame takes about 1 MB */
+#define RT_MAXDATA    (RT_RING / 4)
+#define RT_STALL_MS   5000
+#define RT_PENDING_AT 0xD064u              /* r_3dfx2.dll: grBufferNumPending's pointer */
+#define RT_RESOLVED   0xD218u              /* not 0: it has looked its Glide pointers up */
+#define RT_RESOLVE    0x5410u              /* the lookup, run again by fxGlideShutdown ... */
+#define RT_RESOLVE_AT 0x60A0u              /* ... here, before its jump to grGlideShutdown */
+#define RT_VERTEX     0x3Cu                /* GrVertex */
+
+enum { RTK_CALL, RTK_SWAP, RTK_WRAP };
+
+typedef struct {                           /* followed by the arguments and then the data they point to */
+    unsigned int size;                     /* of the whole record, a multiple of 16 */
+    void *fn;
+    unsigned int *result;                  /* where the answer goes, or NULL */
+    unsigned short nargs, kind;
+    unsigned int arg[];
+} RtCmd;
+
+/* id, pointer's offset in r_3dfx2.dll, decorated name in glide2x.dll, arguments: handled by a plain proxy */
+#define RT_PLAIN(X) \
+    X(ALPHABLEND, 0xD04C, "_grAlphaBlendFunction@16", 4) X(ALPHACOMBINE, 0xD050, "_grAlphaCombine@20", 5) \
+    X(ALPHATEST, 0xD058, "_grAlphaTestFunction@4", 1) X(ALPHAREF, 0xD05C, "_grAlphaTestReferenceValue@4", 1) \
+    X(CLEAR, 0xD060, "_grBufferClear@12", 3) X(CHROMAMODE, 0xD070, "_grChromakeyMode@4", 1) \
+    X(CHROMAVALUE, 0xD074, "_grChromakeyValue@4", 1) X(COLORCOMBINE, 0xD07C, "_grColorCombine@20", 5) \
+    X(COLORMASK, 0xD080, "_grColorMask@8", 2) X(CONSTANT, 0xD084, "_grConstantColorValue@4", 1) \
+    X(CULL, 0xD08C, "_grCullMode@4", 1) X(DEPTHFUNC, 0xD094, "_grDepthBufferFunction@4", 1) \
+    X(DEPTHMODE, 0xD098, "_grDepthBufferMode@4", 1) X(DEPTHMASK, 0xD09C, "_grDepthMask@4", 1) \
+    X(GAMMA, 0xD0D4, "_grGammaCorrectionValue@4", 1) X(RENDERBUFFER, 0xD114, "_grRenderBuffer@4", 1) \
+    X(CLAMPMODE, 0xD164, "_grTexClampMode@12", 3) X(TEXCOMBINE, 0xD168, "_grTexCombine@28", 7) \
+    X(FILTER, 0xD188, "_grTexFilterMode@12", 3)
+/* with a proxy of their own */
+#define RT_OTHER(X) \
+    X(PENDING, RT_PENDING_AT, "_grBufferNumPending@0", 0) X(SWAP, 0xD068, "_grBufferSwap@4", 1) \
+    X(LINE, 0xD0A8, "_grDrawLine@8", 2) X(POLYGON, 0xD0B8, "_grDrawPolygon@12", 3) \
+    X(VLIST, 0xD0BC, "_grDrawPolygonVertexList@8", 2) X(TRIANGLE, 0xD0C0, "_grDrawTriangle@12", 3) \
+    X(GETSTATE, 0xD0D8, "_grGlideGetState@4", 1) X(INIT, 0xD0E0, "_grGlideInit@0", 0) \
+    X(SETSTATE, 0xD0E4, "_grGlideSetState@4", 1) X(SHUTDOWN, 0xD0EC, "_grGlideShutdown@0", 0) \
+    X(LFBWRITE, 0xD110, "_grLfbWriteRegion@32", 8) X(SSTCONTROL, 0xD120, "_grSstControl@4", 1) \
+    X(BOARDS, 0xD134, "_grSstQueryBoards@4", 1) X(HARDWARE, 0xD138, "_grSstQueryHardware@4", 1) \
+    X(HEIGHT, 0xD140, "_grSstScreenHeight@0", 0) X(WIDTH, 0xD144, "_grSstScreenWidth@0", 0) \
+    X(SELECT, 0xD148, "_grSstSelect@4", 1) X(WINCLOSE, 0xD158, "_grSstWinClose@0", 0) \
+    X(WINOPEN, 0xD15C, "_grSstWinOpen@28", 7) X(DOWNLOAD, 0xD178, "_grTexDownloadMipMapLevel@32", 8) \
+    X(MAXADDR, 0xD190, "_grTexMaxAddress@4", 1) X(MINADDR, 0xD194, "_grTexMinAddress@4", 1) \
+    X(TEXSOURCE, 0xD1A8, "_grTexSource@16", 4) X(MEMREQUIRED, 0xD1AC, "_grTexTextureMemRequired@8", 2)
+#define RT_ENUM(id, at, name, n) RT_##id,
+enum { RT_PLAIN(RT_ENUM) RT_OTHER(RT_ENUM) RT_N };
+#define RT_SLOT(id, at, name, n) { at, name },
+static const struct { unsigned int at; const char *name; } g_rt_slot[RT_N] = { RT_PLAIN(RT_SLOT) RT_OTHER(RT_SLOT) };
+
+static int g_rt_mode;                      /* INI RenderThread */
+static void *g_rt_real[RT_N];              /* glide2x.dll's functions */
+static unsigned char *g_rt_ring, *g_rt_r3;
+static unsigned int g_rt_head, g_rt_tail;  /* bytes written and replayed, modulo 2^32 */
+static int g_rt_sleeping, g_rt_waiting, g_rt_quit;
+static HANDLE g_rt_thread, g_rt_wake, g_rt_done;
+static DWORD g_rt_owner;                   /* the game's thread, the only one that records */
+static int g_rt_inside;                    /* check mode: a record is being made into its call */
+static unsigned int g_rt_sent, g_rt_shown;     /* swaps recorded and made */
+static unsigned short g_rt_cw;
+static unsigned int g_rt_mxcsr;
+static unsigned long long g_rt_began;      /* profiler: the record being written */
+/* profiler, written by the render thread: its time in calls and in swaps (time stamp counter / 16, wrapping), and the
+ * longest time between two of its swaps in performance counts */
+static volatile unsigned int g_rt_run, g_rt_swaptime, g_rt_gap;
+static unsigned int g_rt_screen[2], g_rt_texmin[2], g_rt_texmax[2], g_rt_known;    /* answers that do not change */
+
+static unsigned int __attribute__((force_align_arg_pointer)) RtInvoke(void *fn, const unsigned int *a, unsigned int n)
+{
+    typedef unsigned int U;
+    switch (n) {
+    case 0: return ((U (__stdcall *)(void))fn)();
+    case 1: return ((U (__stdcall *)(U))fn)(a[0]);
+    case 2: return ((U (__stdcall *)(U, U))fn)(a[0], a[1]);
+    case 3: return ((U (__stdcall *)(U, U, U))fn)(a[0], a[1], a[2]);
+    case 4: return ((U (__stdcall *)(U, U, U, U))fn)(a[0], a[1], a[2], a[3]);
+    case 5: return ((U (__stdcall *)(U, U, U, U, U))fn)(a[0], a[1], a[2], a[3], a[4]);
+    case 7: return ((U (__stdcall *)(U, U, U, U, U, U, U))fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+    case 8: return ((U (__stdcall *)(U, U, U, U, U, U, U, U))fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+    }
+    return 0;
+}
+
+/* The record at the tail, and the tail past it. */
+static void RtStep(void)
+{
+    unsigned int tail = g_rt_tail;
+    const RtCmd *c = (const RtCmd *)(g_rt_ring + tail % RT_RING);
+    unsigned int size = c->size;
+    if (c->kind == RTK_CALL) {
+        unsigned int r = RtInvoke(c->fn, c->arg, c->nargs);
+        if (c->result)
+            *c->result = r;
+    } else if (c->kind == RTK_SWAP) {
+        static LONGLONG last;
+        unsigned long long began = __rdtsc();
+        LARGE_INTEGER now;
+        while ((int)RtInvoke(g_rt_real[RT_PENDING], NULL, 0) > 0)       /* as the renderer's Flip does */
+            _mm_pause();
+        RtInvoke(c->fn, c->arg, c->nargs);
+        g_rt_swaptime += (unsigned int)((__rdtsc() - began) >> 4);
+        QueryPerformanceCounter(&now);
+        if (last && now.QuadPart - last > (LONGLONG)g_rt_gap)
+            g_rt_gap = (unsigned int)(now.QuadPart - last);
+        last = now.QuadPart;
+        __atomic_store_n(&g_rt_shown, g_rt_shown + 1, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&g_rt_tail, tail + size, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_rt_waiting, __ATOMIC_SEQ_CST))
+        SetEvent(g_rt_done);
+}
+
+static DWORD WINAPI __attribute__((force_align_arg_pointer)) RtThread(void *unused)
+{
+    (void)unused;
+    __asm__ volatile("fldcw %0" : : "m"(g_rt_cw));         /* round as the game's thread does */
+    __asm__ volatile("ldmxcsr %0" : : "m"(g_rt_mxcsr));
+    for (;;) {
+        unsigned long long began;
+        if (__atomic_load_n(&g_rt_head, __ATOMIC_ACQUIRE) == g_rt_tail) {
+            unsigned long long since = __rdtsc();
+            while (__atomic_load_n(&g_rt_head, __ATOMIC_ACQUIRE) == g_rt_tail && __rdtsc() - since < 400000)
+                _mm_pause();                               /* about 0.1 ms: the next call is usually near */
+            if (__atomic_load_n(&g_rt_head, __ATOMIC_ACQUIRE) == g_rt_tail) {
+                __atomic_store_n(&g_rt_sleeping, 1, __ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&g_rt_head, __ATOMIC_SEQ_CST) == g_rt_tail &&
+                    !__atomic_load_n(&g_rt_quit, __ATOMIC_SEQ_CST))
+                    WaitForSingleObject(g_rt_wake, INFINITE);
+                __atomic_store_n(&g_rt_sleeping, 0, __ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&g_rt_head, __ATOMIC_ACQUIRE) == g_rt_tail) {
+                    if (__atomic_load_n(&g_rt_quit, __ATOMIC_ACQUIRE))
+                        return 0;
+                    continue;
+                }
+            }
+        }
+        began = __rdtsc();
+        while (__atomic_load_n(&g_rt_head, __ATOMIC_ACQUIRE) != g_rt_tail) {
+            unsigned int shown = g_rt_shown;
+            RtStep();
+            if (g_rt_shown != shown)
+                break;                                     /* so that the time is added up every frame */
+        }
+        g_rt_run += (unsigned int)((__rdtsc() - began) >> 4);
+    }
+}
+
+/* One turn of a wait of the game's thread for the render thread. Messages other threads send to the game's window
+ * (the display side may, while it shows a frame) are let through; posted ones stay for the game's own loop. A window
+ * procedure run here may call Glide: every wait is where no record is half written. Should it then wait for the very
+ * thread that sent the message, that thread is answered after half a second, so that the two cannot lock up. */
+static void RtWait(unsigned int *turns, DWORD *since)
+{
+    static int told;
+    MSG m;
+    if (++*turns < 2000) {
+        _mm_pause();
+        return;
+    }
+    if (*turns == 2000)
+        *since = GetTickCount();
+    else {
+        DWORD waited = GetTickCount() - *since;
+        if (waited > 500 && InSendMessage())
+            ReplyMessage(0);
+        if (!told && waited > RT_STALL_MS) {
+            told = 1;
+            Log("Render thread: no progress for %d s", RT_STALL_MS / 1000);
+        }
+    }
+    __atomic_store_n(&g_rt_waiting, 1, __ATOMIC_SEQ_CST);
+    MsgWaitForMultipleObjects(1, &g_rt_done, FALSE, 1, QS_SENDMESSAGE);
+    __atomic_store_n(&g_rt_waiting, 0, __ATOMIC_SEQ_CST);
+    PeekMessageA(&m, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+}
+
+/* Wait until the render thread has replayed up to "pos". */
+static void RtUntil(unsigned int pos, int section)
+{
+    unsigned long long began;
+    unsigned int turns = 0;
+    DWORD since = 0;
+    if ((int)(__atomic_load_n(&g_rt_tail, __ATOMIC_ACQUIRE) - pos) >= 0)
+        return;
+    began = PStart();
+    while ((int)(__atomic_load_n(&g_rt_tail, __ATOMIC_ACQUIRE) - pos) < 0)
+        RtWait(&turns, &since);
+    PEnd(section, began);
+}
+
+static void RtDrain(void)
+{
+    if (g_rt_thread)
+        RtUntil(g_rt_head, P_QSYNC);
+}
+
+/* Glide calls from another thread (none are expected) wait for the queue and are made where they are; so are, in
+ * check mode, calls made while one is being made (by a window procedure). */
+static inline int RtForeign(void)
+{
+    static int told;
+    if (g_rt_inside)
+        return 1;
+    if (GetCurrentThreadId() == g_rt_owner)
+        return 0;
+    if (!told) {
+        told = 1;
+        Log("Render thread: a Glide call from another thread, made there");
+    }
+    while (__atomic_load_n(&g_rt_tail, __ATOMIC_ACQUIRE) != __atomic_load_n(&g_rt_head, __ATOMIC_ACQUIRE))
+        Sleep(0);
+    return 1;
+}
+
+static void RtPublish(unsigned int head)
+{
+    __atomic_store_n(&g_rt_head, head, __ATOMIC_SEQ_CST);
+    if (g_rt_mode == 2 && __atomic_load_n(&g_rt_sleeping, __ATOMIC_SEQ_CST))
+        SetEvent(g_rt_wake);
+}
+
+/* Room for a record with "nargs" arguments and "data" bytes after them, waiting while the ring is full. */
+static RtCmd *RtBegin(void *fn, int kind, unsigned int nargs, unsigned int data)
+{
+    unsigned int size = (sizeof(RtCmd) + nargs * 4 + data + 15) & ~15u, turns = 0;
+    DWORD since = 0;
+    for (;;) {
+        unsigned int head = g_rt_head, at = head % RT_RING, skip = at + size > RT_RING ? RT_RING - at : 0;
+        if (head + skip + size - __atomic_load_n(&g_rt_tail, __ATOMIC_ACQUIRE) <= RT_RING) {
+            RtCmd *c = (RtCmd *)(g_rt_ring + at);
+            if (skip) {                                    /* a record does not wrap: skip to the start */
+                c->size = skip;
+                c->kind = RTK_WRAP;
+                RtPublish(head + skip);
+                if (g_rt_mode == 1)
+                    RtStep();
+                continue;
+            }
+            g_rt_began = PStart();
+            c->size = size;
+            c->fn = fn;
+            c->result = NULL;
+            c->nargs = (unsigned short)nargs;
+            c->kind = (unsigned short)kind;
+            return c;
+        }
+        {
+            unsigned long long began = PStart();
+            RtWait(&turns, &since);
+            PEnd(P_QFULL, began);
+        }
+    }
+}
+
+static void RtCommit(const RtCmd *c)
+{
+    PCount(C_QCALLS);
+    PEnd(P_QREC, g_rt_began);
+    RtPublish(g_rt_head + c->size);
+    if (g_rt_mode == 1) {
+        g_rt_inside = 1;
+        RtStep();
+        g_rt_inside = 0;
+    }
+}
+
+static void RtCall(int id, const unsigned int *a, unsigned int n)
+{
+    RtCmd *c;
+    if (RtForeign()) {
+        RtInvoke(g_rt_real[id], a, n);
+        return;
+    }
+    c = RtBegin(g_rt_real[id], RTK_CALL, n, 0);
+    memcpy(c->arg, a, n * 4);
+    RtCommit(c);
+}
+
+/* A call that answers, or whose pointers are the caller's own: queued, and waited for. */
+static unsigned int RtSync(int id, const unsigned int *a, unsigned int n)
+{
+    unsigned int result = 0;
+    RtCmd *c;
+    if (RtForeign())
+        return RtInvoke(g_rt_real[id], a, n);
+    c = RtBegin(g_rt_real[id], RTK_CALL, n, 0);
+    memcpy(c->arg, a, n * 4);
+    c->result = &result;
+    PCount(C_QSYNC);
+    RtCommit(c);
+    RtUntil(g_rt_head, P_QSYNC);
+    return result;
+}
+
+/* A call that stays on the game's thread, with the queue empty. */
+static unsigned int RtDirect(int id, const unsigned int *a, unsigned int n)
+{
+    if (!RtForeign())
+        RtDrain();
+    return RtInvoke(g_rt_real[id], a, n);
+}
+
+#define RT_PROXY static __stdcall __attribute__((force_align_arg_pointer))
+#define U unsigned int
+#define RT_ARGS1 U a
+#define RT_ARGS2 U a, U b
+#define RT_ARGS3 U a, U b, U c
+#define RT_ARGS4 U a, U b, U c, U d
+#define RT_ARGS5 U a, U b, U c, U d, U e
+#define RT_ARGS7 U a, U b, U c, U d, U e, U f, U g
+#define RT_LIST1 a
+#define RT_LIST2 a, b
+#define RT_LIST3 a, b, c
+#define RT_LIST4 a, b, c, d
+#define RT_LIST5 a, b, c, d, e
+#define RT_LIST7 a, b, c, d, e, f, g
+#define RT_DEFINE(id, at, name, n) \
+    RT_PROXY void Rt_##id(RT_ARGS##n) { U v[n] = {RT_LIST##n}; RtCall(RT_##id, v, n); }
+RT_PLAIN(RT_DEFINE)
+
+RT_PROXY U Rt_PENDING(void) { return 0; }        /* the queued swap waits for the real count */
+
+RT_PROXY void Rt_SWAP(U interval)
+{
+    unsigned long long began;
+    unsigned int turns = 0, depth, frames;
+    DWORD since = 0;
+    RtCmd *c;
+    if (RtForeign()) {
+        RtInvoke(g_rt_real[RT_SWAP], &interval, 1);
+        return;
+    }
+    c = RtBegin(g_rt_real[RT_SWAP], RTK_SWAP, 1, 0);
+    c->arg[0] = interval;
+    g_rt_sent++;
+    if (g_profile) {
+        depth = g_rt_head + c->size - __atomic_load_n(&g_rt_tail, __ATOMIC_ACQUIRE);
+        frames = g_rt_sent - __atomic_load_n(&g_rt_shown, __ATOMIC_ACQUIRE);
+        if (depth / 1024.0 > g_pv[V_QKB]) g_pv[V_QKB] = depth / 1024.0;
+        if (frames > g_pv[V_QFRAMES]) g_pv[V_QFRAMES] = frames;
+    }
+    RtCommit(c);
+    /* back-pressure: at most one swap queued behind the frame now being recorded */
+    if (g_rt_sent - __atomic_load_n(&g_rt_shown, __ATOMIC_ACQUIRE) <= 1)
+        return;
+    PCount(C_QPACE);
+    began = PStart();
+    while (g_rt_sent - __atomic_load_n(&g_rt_shown, __ATOMIC_ACQUIRE) > 1)
+        RtWait(&turns, &since);
+    PEnd(P_QPACE, began);
+}
+
+/* The data of a record: after its arguments. */
+static inline unsigned char *RtData(RtCmd *c) { return (unsigned char *)(c->arg + c->nargs); }
+
+/* Vertices are copied when the call is made: the mod rewrites their depth afterwards. */
+static void RtVertices(int id, const unsigned char *const *v, unsigned int n)
+{
+    unsigned int i, a[3];
+    RtCmd *c;
+    if (RtForeign()) {
+        for (i = 0; i < n; i++)
+            a[i] = (U)(UINT_PTR)v[i];
+        RtInvoke(g_rt_real[id], a, n);
+        return;
+    }
+    c = RtBegin(g_rt_real[id], RTK_CALL, n, n * RT_VERTEX);
+    for (i = 0; i < n; i++) {
+        unsigned char *to = RtData(c) + i * RT_VERTEX;
+        memcpy(to, v[i], RT_VERTEX);
+        c->arg[i] = (U)(UINT_PTR)to;
+    }
+    RtCommit(c);
+}
+
+RT_PROXY void Rt_LINE(const unsigned char *a, const unsigned char *b)
+{
+    const unsigned char *v[2] = {a, b};
+    RtVertices(RT_LINE, v, 2);
+}
+
+RT_PROXY void Rt_TRIANGLE(const unsigned char *a, const unsigned char *b, const unsigned char *c)
+{
+    const unsigned char *v[3] = {a, b, c};
+    RtVertices(RT_TRIANGLE, v, 3);
+}
+
+RT_PROXY void Rt_VLIST(U n, const unsigned char *v)
+{
+    U a[2] = {n, (U)(UINT_PTR)v};
+    RtCmd *c;
+    if (n > 64 || RtForeign()) {
+        RtSync(RT_VLIST, a, 2);
+        return;
+    }
+    c = RtBegin(g_rt_real[RT_VLIST], RTK_CALL, 2, n * RT_VERTEX);
+    memcpy(RtData(c), v, n * RT_VERTEX);
+    c->arg[0] = n;
+    c->arg[1] = (U)(UINT_PTR)RtData(c);
+    RtCommit(c);
+}
+
+/* grDrawPolygon(n, indices, vertices): only the vertices named are copied, in their order. */
+RT_PROXY void Rt_POLYGON(U n, const int *index, const unsigned char *v)
+{
+    U a[3] = {n, (U)(UINT_PTR)index, (U)(UINT_PTR)v}, i;
+    unsigned char *to;
+    int *list;
+    RtCmd *c;
+    if (n > 64 || RtForeign()) {
+        RtSync(RT_POLYGON, a, 3);
+        return;
+    }
+    c = RtBegin(g_rt_real[RT_POLYGON], RTK_CALL, 3, n * (4 + RT_VERTEX));
+    list = (int *)RtData(c);
+    to = RtData(c) + n * 4;
+    for (i = 0; i < n; i++) {
+        list[i] = (int)i;
+        memcpy(to + i * RT_VERTEX, v + index[i] * (int)RT_VERTEX, RT_VERTEX);
+    }
+    c->arg[0] = n;
+    c->arg[1] = (U)(UINT_PTR)list;
+    c->arg[2] = (U)(UINT_PTR)to;
+    RtCommit(c);
+}
+
+RT_PROXY void Rt_TEXSOURCE(U tmu, U address, U evenodd, const unsigned int *info)
+{
+    U a[4] = {tmu, address, evenodd, (U)(UINT_PTR)info};
+    RtCmd *c;
+    if (RtForeign()) {
+        RtInvoke(g_rt_real[RT_TEXSOURCE], a, 4);
+        return;
+    }
+    c = RtBegin(g_rt_real[RT_TEXSOURCE], RTK_CALL, 4, 20);          /* GrTexInfo: 4 numbers and the data pointer */
+    memcpy(RtData(c), info, 20);
+    memcpy(c->arg, a, 12);
+    c->arg[3] = (U)(UINT_PTR)RtData(c);
+    RtCommit(c);
+}
+
+/* Bytes of one mip level: GR_LOD_256 (0) .. GR_LOD_1 (8), GR_ASPECT_8x1 (0) .. 1x1 (3) .. 1x8 (6); 0 if unknown. */
+static unsigned int RtTexBytes(U lod, U aspect, U format)
+{
+    unsigned int w, h;
+    if (lod > 8 || aspect > 6 || format > 14 || format == 6 || format == 7)
+        return 0;
+    w = h = 256u >> lod;
+    if (aspect < 3) h >>= 3 - aspect;
+    else w >>= aspect - 3;
+    if (!w) w = 1;
+    if (!h) h = 1;
+    return w * h * (format >= 8 ? 2 : 1);
+}
+
+RT_PROXY void Rt_DOWNLOAD(U tmu, U start, U lod, U largest, U aspect, U format, U evenodd, const void *data)
+{
+    U a[8] = {tmu, start, lod, largest, aspect, format, evenodd, (U)(UINT_PTR)data};
+    unsigned int bytes = RtTexBytes(lod, aspect, format);
+    RtCmd *c;
+    if (!bytes || bytes > RT_MAXDATA || !data || RtForeign()) {
+        RtSync(RT_DOWNLOAD, a, 8);
+        return;
+    }
+    c = RtBegin(g_rt_real[RT_DOWNLOAD], RTK_CALL, 8, bytes);
+    memcpy(RtData(c), data, bytes);
+    memcpy(c->arg, a, 28);
+    c->arg[7] = (U)(UINT_PTR)RtData(c);
+    RtCommit(c);
+}
+
+RT_PROXY void Rt_GETSTATE(U state) { RtSync(RT_GETSTATE, &state, 1); }
+RT_PROXY void Rt_SETSTATE(U state) { RtSync(RT_SETSTATE, &state, 1); }
+RT_PROXY U Rt_LFBWRITE(U buffer, U x, U y, U format, U w, U h, U stride, U data)
+{
+    U a[8] = {buffer, x, y, format, w, h, stride, data};
+    return RtSync(RT_LFBWRITE, a, 8);
+}
+
+/* The window, the board and Glide itself: on the game's thread. */
+RT_PROXY void Rt_INIT(void) { RtDirect(RT_INIT, NULL, 0); }
+RT_PROXY void Rt_SHUTDOWN(void) { g_rt_known = 0; RtDirect(RT_SHUTDOWN, NULL, 0); }
+RT_PROXY void Rt_SSTCONTROL(U code) { RtDirect(RT_SSTCONTROL, &code, 1); }
+RT_PROXY U Rt_BOARDS(U out) { return RtDirect(RT_BOARDS, &out, 1); }
+RT_PROXY U Rt_HARDWARE(U out) { return RtDirect(RT_HARDWARE, &out, 1); }
+RT_PROXY void Rt_SELECT(U board) { RtDirect(RT_SELECT, &board, 1); }
+RT_PROXY void Rt_WINCLOSE(void) { g_rt_known = 0; RtDirect(RT_WINCLOSE, NULL, 0); }
+RT_PROXY U Rt_WINOPEN(U window, U res, U refresh, U format, U origin, U colors, U aux)
+{
+    U a[7] = {window, res, refresh, format, origin, colors, aux};
+    g_rt_known = 0;
+    return RtDirect(RT_WINOPEN, a, 7);
+}
+
+/* Answers that stay the same while the window is open are asked once. */
+static U RtKnown(int bit, U *held, int id, U arg, U n)
+{
+    if (!(g_rt_known & (1u << bit))) {
+        *held = RtSync(id, &arg, n);
+        g_rt_known |= 1u << bit;
+    }
+    return *held;
+}
+RT_PROXY U Rt_WIDTH(void) { return RtKnown(0, &g_rt_screen[0], RT_WIDTH, 0, 0); }
+RT_PROXY U Rt_HEIGHT(void) { return RtKnown(1, &g_rt_screen[1], RT_HEIGHT, 0, 0); }
+RT_PROXY U Rt_MINADDR(U tmu)
+{
+    return tmu < 2 ? RtKnown(2 + tmu, &g_rt_texmin[tmu], RT_MINADDR, tmu, 1) : RtSync(RT_MINADDR, &tmu, 1);
+}
+RT_PROXY U Rt_MAXADDR(U tmu)
+{
+    return tmu < 2 ? RtKnown(4 + tmu, &g_rt_texmax[tmu], RT_MAXADDR, tmu, 1) : RtSync(RT_MAXADDR, &tmu, 1);
+}
+/* grTexTextureMemRequired only computes from its arguments: no need to wait for the queue. */
+RT_PROXY U Rt_MEMREQUIRED(U evenodd, U info)
+{
+    U a[2] = {evenodd, info};
+    return RtInvoke(g_rt_real[RT_MEMREQUIRED], a, 2);
+}
+#undef U
+
+#define RT_ADDRESS(id, at, name, n) (void *)Rt_##id,
+static void *const g_rt_proxy[RT_N] = { RT_PLAIN(RT_ADDRESS) RT_OTHER(RT_ADDRESS) };
+
+static int HookCall(unsigned int site, unsigned int target, const void *to);
+
+/* In place of fxGlideShutdown's second lookup of the pointers, which puts glide2x.dll's own back. */
+static int __cdecl __attribute__((force_align_arg_pointer)) RtShutdownHook(void)
+{
+    RtDrain();
+    g_rt_known = 0;
+    return ((int (__cdecl *)(void))(g_rt_r3 + RT_RESOLVE))();
+}
+
+/* Once the renderer has looked its pointers up (and again if it does so again): the proxies take their place. Called
+ * between frames from the game's thread. */
+static void RtInstall(void)
+{
+    static unsigned char *refused;
+    unsigned char *b = (unsigned char *)GetModuleHandleA("r_3dfx2.dll"), *at;
+    HMODULE glide;
+    void **slot;
+    DWORD old;
+    int i;
+    if (!b || b == refused || *(void **)(b + RT_PENDING_AT) == (void *)Rt_PENDING || !*(const int *)(b + RT_RESOLVED))
+        return;
+    glide = GetModuleHandleA("glide2x.dll");
+    if (!glide)
+        return;
+    for (i = 0; i < RT_N; i++) {
+        void *real = (void *)GetProcAddress(glide, g_rt_slot[i].name);
+        if (!real || *(void **)(b + g_rt_slot[i].at) != real)
+            break;
+        g_rt_real[i] = real;
+    }
+    at = b + RT_RESOLVE_AT;
+    if (i != RT_N || at[0] != 0xE8 ||
+        (RT_RESOLVE_AT + 5 + *(int *)(at + 1) != RT_RESOLVE &&
+         at + 5 + *(int *)(at + 1) != (unsigned char *)RtShutdownHook)) {
+        refused = b;
+        Log("Render thread: r_3dfx2.dll or glide2x.dll not as expected (%s), Glide called as before",
+            i != RT_N ? g_rt_slot[i].name : "shutdown");
+        return;
+    }
+    if (!g_rt_ring) {
+        g_rt_ring = VirtualAlloc(NULL, RT_RING, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        g_rt_wake = CreateEventA(NULL, FALSE, FALSE, NULL);
+        g_rt_done = CreateEventA(NULL, FALSE, FALSE, NULL);
+        g_rt_owner = GetCurrentThreadId();
+        __asm__ volatile("fnstcw %0" : "=m"(g_rt_cw));
+        __asm__ volatile("stmxcsr %0" : "=m"(g_rt_mxcsr));
+        if (g_rt_ring && g_rt_wake && g_rt_done)
+            g_rt_thread = g_rt_mode == 2 ? CreateThread(NULL, 0, RtThread, NULL, 0, NULL) : GetCurrentThread();
+    }
+    g_rt_r3 = b;
+    if (!g_rt_thread ||
+        (RT_RESOLVE_AT + 5 + *(int *)(at + 1) == RT_RESOLVE &&
+         !HookCall((unsigned int)(UINT_PTR)at, (unsigned int)(UINT_PTR)(b + RT_RESOLVE),
+                   (const void *)RtShutdownHook))) {
+        refused = b;
+        Log("Render thread: could not be set up, Glide called as before");
+        return;
+    }
+    for (i = 0; i < RT_N; i++) {
+        slot = (void **)(b + g_rt_slot[i].at);
+        if (!VirtualProtect(slot, 4, PAGE_READWRITE, &old)) {
+            refused = b;                   /* the ones replaced so far stay correct */
+            Log("Render thread: a pointer of r_3dfx2.dll cannot be written");
+            return;
+        }
+        *slot = g_rt_proxy[i];
+        VirtualProtect(slot, 4, old, &old);
+    }
+    Log("Render thread: %d Glide functions %s", RT_N,
+        g_rt_mode == 2 ? "recorded and made on a second thread" : "recorded and made at once (check mode)");
+}
+
+/* The process is about to end: the queue is emptied and the thread stopped, waiting at most half a second. */
+static void RtStop(void)
+{
+    DWORD since = GetTickCount();
+    if (!g_rt_thread || g_rt_mode != 2 || GetCurrentThreadId() == GetThreadId(g_rt_thread))
+        return;
+    __atomic_store_n(&g_rt_quit, 1, __ATOMIC_SEQ_CST);
+    SetEvent(g_rt_wake);
+    while (WaitForSingleObject(g_rt_thread, 1) == WAIT_TIMEOUT && GetTickCount() - since < 500) {
+        MSG m;
+        PeekMessageA(&m, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+    }
+}
+
+/* INI RenderThread: 2 needs a second processor. */
+static void RtMode(void)
+{
+    DWORD_PTR process = 0, system = 0;
+    g_rt_mode = (int)GetPrivateProfileIntA("BuggyTweaks", "RenderThread", 2, g_ini);
+    if (g_rt_mode < 0 || g_rt_mode > 2)
+        g_rt_mode = 2;
+    if (g_rt_mode == 2 && GetProcessAffinityMask(GetCurrentProcess(), &process, &system) && !(process & (process - 1))) {
+        Log("Render thread: the game is held to one processor, not used");
+        g_rt_mode = 0;
+    }
+    if (!g_rt_mode)
+        Log("Render thread: off");
+}
+
+/* The render thread's side of the profile, added to this frame's. */
+static void RtProfile(double ms_per_count)
+{
+    static unsigned int run, swaptime;
+    unsigned int r = g_rt_run, s = g_rt_swaptime;
+    g_pt[P_RRUN] += (unsigned long long)(r - run) << 4;
+    g_pt[P_RSWAP] += (unsigned long long)(s - swaptime) << 4;
+    run = r;
+    swaptime = s;
+    g_pv[V_RGAP] = __atomic_exchange_n(&g_rt_gap, 0, __ATOMIC_RELAXED) * ms_per_count;
+}
+
 static int PText(char *text, int size, const double *ms, const double *count)
 {
     int i, at = 0;
@@ -852,6 +1504,7 @@ static void ProfileFrame(LONGLONG entered, unsigned int steps)
         double frame = (now.QuadPart - last) * 1000.0 / g_freq.QuadPart;
         double busy = (entered - last) * 1000.0 / g_freq.QuadPart;
         double per_tick = frame / (double)(tsc - last_tsc), ms[P_N + V_N], count[C_N];
+        RtProfile(1000.0 / g_freq.QuadPart);
         for (i = 0; i < P_N + V_N; i++) {
             ms[i] = i < P_N ? (double)g_pt[i] * per_tick : g_pv[i - P_N];
             sum[i] += ms[i];
@@ -964,6 +1617,8 @@ unsigned int __cdecl __attribute__((force_align_arg_pointer)) Timing(void)
     *(volatile DWORD *)TICK_LAST = tick;
     *(volatile unsigned int *)STEPS_VAR = steps;
     g_frame++;
+    if (g_rt_mode)
+        RtInstall();
     if (g_profile)
         ProfileFrame(entered, steps);
     return steps;
@@ -974,6 +1629,7 @@ unsigned int __cdecl __attribute__((force_align_arg_pointer)) Timing(void)
 
 static void WINAPI QuickExit(UINT code)
 {
+    RtStop();
     SpikeStop();
     TFlush();
     Log("Quit (code %u): process ended without unloading the DLLs", code);
@@ -5424,6 +6080,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         g_diag = GetPrivateProfileIntA("BuggyTweaks", "Diagnostics", 0, g_ini) != 0;      /* TEMP */
         g_zskip = Wanted("DepthSkip");
         g_sort = Wanted("SortByTexture");
+        RtMode();
         limiter = GetPrivateProfileIntA("BuggyTweaks", "OriginalSpeed", 0, g_ini) ? 0 : PatchLimiter();   /* TEMP test */
         if (!limiter && GetPrivateProfileIntA("BuggyTweaks", "OriginalSpeed", 0, g_ini))
             Log("TEMP test: the game's own frame limiter (original speed)");
@@ -5431,6 +6088,10 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             Log("Game speed: %d logic steps per second, one frame per step", g_rate);
         else
             Log("Frame limiter not as expected (another version of bug.exe?): game speed left as it is");
+        if (!limiter && g_rt_mode) {                  /* it is set up from the limiter */
+            g_rt_mode = 0;
+            Log("Render thread: needs the frame limiter patch, not used");
+        }
         if (PatchByte(0x487CF6, 0x74, 0xEB) + PatchByte(0x40195F, 0x74, 0xEB) == 2)   /* je -> jmp, twice */
             Log("3dfx renderer: 32-bit desktop accepted");
         else
