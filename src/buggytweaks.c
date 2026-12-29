@@ -163,7 +163,8 @@
  *
  * Renderer state. The renderer sets colour, alpha and blend modes and the texture again for every polygon of the
  * batch, and each of those calls costs in dgVoodoo; a call that would set what is set already is left out (with the
- * depth buffer's hooks).
+ * depth buffer's hooks), each of the three calls of a mode change on its own. Waiting depth draws are drawn without the
+ * colour combine and blend calls (no colour is written).
  *
  * Interpolation (INI FrameRate). The logic stays at LogicRate steps per second with one frame of the game's own per step;
  * between two of those, FrameRate / LogicRate - 1 more frames are rendered for real, with the camera and the cars
@@ -191,7 +192,7 @@
 #include <x86intrin.h>
 #include <emmintrin.h>
 
-#define VERSION "0.11.5"
+#define VERSION "0.11.6"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -261,7 +262,7 @@ enum { P_DRAW3D, P_WALK, P_PRECLIP, P_NEAR, P_SCREEN, P_OWN, P_FINISH, P_PROJ, P
 /* milliseconds taken from the performance counter (pacing, see FrameWait), printed after the sections */
 enum { V_LAG, V_SLOT, V_IEST, V_MEST, V_GAP, V_N };
 enum { C_POLYS, C_PROJ, C_NEAR, C_SCREEN, C_CELLS, C_ZDRAW, C_ZWRITE, C_ZSKIP, C_ZFLUSH, C_INTER, C_SKIP, C_LATE,
-       C_LONG, C_N };
+       C_LONG, C_GLDRAW, C_GLTEX, C_GLMODE, C_GLSTATE, C_N };
 static const char *const g_pname[P_N + V_N] = {"draw3d", "walk", "preclip", "near", "screen", "own", "finish", "proj",
                                          "record", "sub", "fine", "cam", "cars", "batch", "zplan", "zpass", "zclear",
                                          "inter", "state", "wait", "save", "iflip", "irender", "iswapin",
@@ -269,7 +270,8 @@ static const char *const g_pname[P_N + V_N] = {"draw3d", "walk", "preclip", "nea
                                          "ipreclip", "ghead",
                                          "gbuild", "gtail", "lag", "slot", "iest", "mest", "gap"};
 static const char *const g_cname[C_N] = {"polys", "proj", "near", "screen", "cells", "ztest", "zwrite", "zskip",
-                                         "zflush", "extra", "skip", "late", "long"};
+                                         "zflush", "extra", "skip", "late", "long",
+                                         "gldraw", "gltex", "glmode", "glstate"};
 static int g_profile;
 static unsigned long long g_pt[P_N];
 static unsigned int g_pc[C_N];
@@ -2663,6 +2665,9 @@ __asm__(".text\n\t.globl _PreClipEntry\n_PreClipEntry:\n\tmovl %esi, _g_prim\n\t
 #define R3_GR_DEPTHFUNC 0xD094u
 #define R3_GR_DEPTHMODE 0xD098u
 #define R3_GR_DEPTHMASK 0xD09Cu
+#define R3_GR_ALPHABLEND   0xD04Cu  /* grAlphaBlendFunction, grAlphaCombine, grColorCombine: the mode function's */
+#define R3_GR_ALPHACOMBINE 0xD050u
+#define R3_GR_COLORCOMBINE 0xD07Cu
 #define R3_BATCH_ABR  0x593984u     /* int32 per polygon: its PlayStation blend mode (0 also for opaque ones) */
 #define GV_OOZ        0x18u         /* GrVertex: ooz, then a */
 #define GV_A          0x1Cu
@@ -2677,6 +2682,8 @@ __asm__(".text\n\t.globl _PreClipEntry\n_PreClipEntry:\n\tmovl %esi, _g_prim\n\t
 typedef void (__stdcall *Gr1)(int);
 typedef void (__stdcall *Gr2)(int, int);
 typedef void (__stdcall *Gr3)(unsigned int, int, int);
+typedef void (__stdcall *Gr4)(int, int, int, int);
+typedef void (__stdcall *Gr5)(int, int, int, int, int);
 typedef void (__stdcall *GrDraw)(int, void *);
 typedef void (__stdcall *GrLine)(void *, void *);
 #define GR(type, at)  ((type)*(void **)(g_r3 + (at)))
@@ -2747,10 +2754,14 @@ void __cdecl __attribute__((force_align_arg_pointer)) PostClip(void *in, ClipLis
 
 static void DepthState(int func, int mask)
 {
-    if (func != g_zfunc)
+    if (func != g_zfunc) {
         GR(Gr1, R3_GR_DEPTHFUNC)(g_zfunc = func);
-    if (mask != g_zmask)
+        PCount(C_GLSTATE);
+    }
+    if (mask != g_zmask) {
         GR(Gr1, R3_GR_DEPTHMASK)(g_zmask = mask);
+        PCount(C_GLSTATE);
+    }
 }
 
 /* Depth draws (see the top). Before a batch's first draw: which opaque polygons must write their depth. Polygon i
@@ -2940,10 +2951,75 @@ static unsigned short g_zpend[R3_MAX_POLYS];      /* the polygons whose depth dr
 static unsigned int g_npend;
 static int g_zfirst;                /* the first polygon that needs one of them */
 
+/* The mode function's three Glide calls, each left out when it would set what is set: most mode changes change only
+ * one or two of them. While only depth is drawn, colour combine and blend are not set at all (they cannot change the
+ * depth test or the alpha test). */
+static int g_cc[5], g_ac[5], g_bf[4];
+static int g_have;                  /* bit per function: the above was set in this batch */
+static int g_depthonly;
+static Gr5 g_real_cc, g_real_ac;
+static Gr4 g_real_bf;
+
+static int Unchanged(int *held, int bit, const int *now, int n)
+{
+    int i, same = g_have & bit;
+    for (i = 0; i < n; i++) {
+        if (held[i] != now[i])
+            same = 0;
+        held[i] = now[i];
+    }
+    g_have |= bit;
+    return same;
+}
+
+static void __stdcall __attribute__((force_align_arg_pointer)) ColorCombine(int a, int b, int c, int d, int e)
+{
+    int now[5] = {a, b, c, d, e};
+    if (g_depthonly || Unchanged(g_cc, 1, now, 5))
+        return;
+    PCount(C_GLMODE);
+    g_real_cc(a, b, c, d, e);
+}
+
+static void __stdcall __attribute__((force_align_arg_pointer)) AlphaCombine(int a, int b, int c, int d, int e)
+{
+    int now[5] = {a, b, c, d, e};
+    if (Unchanged(g_ac, 2, now, 5))
+        return;
+    PCount(C_GLMODE);
+    g_real_ac(a, b, c, d, e);
+}
+
+static void __stdcall __attribute__((force_align_arg_pointer)) BlendFunction(int a, int b, int c, int d)
+{
+    int now[4] = {a, b, c, d};
+    if (g_depthonly || Unchanged(g_bf, 4, now, 4))
+        return;
+    PCount(C_GLMODE);
+    g_real_bf(a, b, c, d);
+}
+
+/* The renderer's mode function, with its three calls going through the ones above. */
+static void SetMode(int abr, int textured)
+{
+    void **cc = (void **)(g_r3 + R3_GR_COLORCOMBINE), **ac = (void **)(g_r3 + R3_GR_ALPHACOMBINE);
+    void **bf = (void **)(g_r3 + R3_GR_ALPHABLEND);
+    g_real_cc = (Gr5)*cc;
+    g_real_ac = (Gr5)*ac;
+    g_real_bf = (Gr4)*bf;
+    *cc = (void *)ColorCombine;
+    *ac = (void *)AlphaCombine;
+    *bf = (void *)BlendFunction;
+    ((void (__cdecl *)(int, int))(g_r3 + R3_SET_MODE))(abr, textured);
+    *cc = (void *)g_real_cc;
+    *ac = (void *)g_real_ac;
+    *bf = (void *)g_real_bf;
+}
+
 static void ApplyState(const BatchState *s)
 {
     if (!g_set_mode || s->abr != g_set.abr || s->textured != g_set.textured) {
-        ((void (__cdecl *)(int, int))(g_r3 + R3_SET_MODE))(s->abr, s->textured);
+        SetMode(s->abr, s->textured);
         g_set.abr = s->abr;
         g_set.textured = s->textured;
         g_set_mode = 1;
@@ -2952,6 +3028,7 @@ static void ApplyState(const BatchState *s)
                         s->evenodd != g_set.evenodd)) {
         GR(void (__stdcall *)(int, unsigned int, unsigned int, void *), R3_GR_TEXSOURCE)(s->tmu, s->address,
                                                                                        s->evenodd, s->info);
+        PCount(C_GLTEX);
         g_set.tmu = s->tmu;
         g_set.address = s->address;
         g_set.evenodd = s->evenodd;
@@ -2982,6 +3059,7 @@ void __stdcall __attribute__((force_align_arg_pointer)) BatchTexture(int tmu, un
 
 static void DrawBatch(unsigned char *v, int n, int line)
 {
+    PCount(C_GLDRAW);
     if (line)
         GR(GrLine, R3_GR_LINE)(v, v + R3_VSTRIDE);
     else
@@ -3005,6 +3083,7 @@ static void DepthFlush(void)
     DepthState(GR_GEQUAL, 1);
     GR(Gr2, R3_GR_COLORMASK)(0, 0);
     GR(Gr1, R3_GR_ALPHATEST)(GR_GREATER);                    /* invisible texels write no depth */
+    g_depthonly = 1;
     for (k = 0; k < g_npend; k++) {
         unsigned int at = g_zpend[k];
         unsigned char *v = g_r3 + R3_BATCH + at * R3_STRIDE + 4;
@@ -3012,8 +3091,12 @@ static void DepthFlush(void)
         SetOoz(v, g_ooz[at], g_zn[at], 1.0f);
         DrawBatch(v, g_zn[at], g_zn[at] == 2);
     }
+    g_depthonly = 0;
     GR(Gr1, R3_GR_ALPHATEST)(GR_ALWAYS);
     GR(Gr2, R3_GR_COLORMASK)(1, 0);
+    if (g_profile)
+        g_pc[C_GLSTATE] += 4;                                /* colour mask and alpha test, off and back */
+    g_set_mode = 0;                                          /* colour combine and blend were not followed */
     ApplyState(&g_want);                                     /* the polygon about to be drawn */
     g_npend = 0;
     g_zfirst = ZT_NEVER;
@@ -3108,6 +3191,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) DepthEnd(void)
     }
     g_zany = 0;
     g_set_mode = g_set_tex = 0;                              /* other code sets these between batches */
+    g_have = 0;
     memset(g_zn, 0, sizeof g_zn);
     *(unsigned int *)(g_r3 + R3_BATCH_N) = 0;
 }
