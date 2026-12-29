@@ -191,7 +191,7 @@
 #include <x86intrin.h>
 #include <emmintrin.h>
 
-#define VERSION "0.11.4"
+#define VERSION "0.11.5"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -1284,26 +1284,34 @@ static int DepthGet(unsigned int key)
 
 typedef struct { unsigned int key, frame; int v[3]; short cx, cy; } View;
 static View g_view_bank[BANKS][DEPTH_SIZE], *g_view = g_view_bank[0];
+/* each entry's key and frame once more, 8 bytes each: probing for a point reads these only (one cache line) */
+typedef struct { unsigned int key, frame; } ViewTag;
+static ViewTag g_vtag_bank[BANKS][DEPTH_SIZE], *g_vtag = g_vtag_bank[0];
 
 static void ViewPut(unsigned int key, const long long *v, int cx, int cy)
 {
     View *slot = NULL, *e;
-    unsigned int i;
+    unsigned int i, at;
     for (i = 0; i < DEPTH_PROBES; i++) {
         unsigned int age;
-        e = &g_view[DepthSlot(key, i)];
-        age = g_frame - e->frame;
-        if (e->key == key && age == 0) {
+        const ViewTag *t;
+        at = DepthSlot(key, i);
+        t = &g_vtag[at];
+        age = g_frame - t->frame;
+        if (t->key == key && age == 0) {
+            e = &g_view[at];
             if (llabs(v[0] - e->v[0]) <= VIEW_SAME && llabs(v[1] - e->v[1]) <= VIEW_SAME &&
                 llabs(v[2] - e->v[2]) <= VIEW_SAME && e->cx == cx && e->cy == cy)
                 return;
-        } else if (!slot && (age > 1 || e->key == key))
-            slot = e;
+        } else if (!slot && (age > 1 || t->key == key))
+            slot = &g_view[at];
     }
     if (!slot)
         return;
     slot->key = key;
     slot->frame = g_frame;
+    g_vtag[slot - g_view].key = key;
+    g_vtag[slot - g_view].frame = g_frame;
     for (i = 0; i < 3; i++)
         slot->v[i] = (int)v[i];
     slot->cx = (short)cx;
@@ -1317,9 +1325,9 @@ static int ViewGet(unsigned int key, const View **found)
     int n = 0;
     for (age = 0; !n && age <= 1; age++)
         for (i = 0; i < DEPTH_PROBES && n < VIEW_CANDS; i++) {
-            const View *e = &g_view[DepthSlot(key, i)];
-            if (e->key == key && g_frame - e->frame == age)
-                found[n++] = e;
+            unsigned int at = DepthSlot(key, i);
+            if (g_vtag[at].key == key && g_frame - g_vtag[at].frame == age)
+                found[n++] = &g_view[at];
         }
     return n;
 }
@@ -1367,19 +1375,34 @@ static int AddedByCar(const unsigned char *prim)
     return a->prim == prim && g_frame - a->frame <= 1 && a->car;
 }
 
-/* The projection of the vertex drawn at "key" that was made for this primitive: the last one before it was added. */
-static const Record *OwnRecord(const unsigned char *prim, unsigned int key)
+/* The projections of the vertices drawn at key[0..n-1] (n 1 to 4) that were made for this primitive: for each, the
+ * last one before it was added, or NULL. One pass for all of them. */
+__attribute__((target("sse2"))) static void OwnRecords(const unsigned char *prim, int n, const unsigned int *key,
+                                                       const Record **own)
 {
     const Added *a = &g_added[((UINT_PTR)prim >> 4) & 65535u];
-    unsigned int i, seq = a->seq;
+    unsigned int i, seq = a->seq, want;
+    __m128i keys;
+    int j;
+    for (j = 0; j < n; j++)
+        own[j] = NULL;
     if (a->prim != prim || g_frame - a->frame > 1 || g_seq - seq > REC_SIZE - REC_WINDOW)
-        return NULL;
+        return;
+    keys = _mm_set_epi32((int)key[n > 3 ? 3 : 0], (int)key[n > 2 ? 2 : 0], (int)key[n > 1 ? 1 : 0], (int)key[0]);
+    want = (1u << n) - 1;
     for (i = 1; i <= REC_WINDOW && i <= seq; i++) {
         const Record *r = &g_rec[(seq - i) & (REC_SIZE - 1)];
-        if ((r->view.key == key || r->cell == key) && g_frame - r->view.frame <= 1)
-            return r;
+        __m128i hit = _mm_or_si128(_mm_cmpeq_epi32(keys, _mm_set1_epi32((int)r->view.key)),
+                                   _mm_cmpeq_epi32(keys, _mm_set1_epi32((int)r->cell)));
+        unsigned int m = (unsigned int)_mm_movemask_ps(_mm_castsi128_ps(hit)) & want;
+        if (!m || g_frame - r->view.frame > 1)
+            continue;
+        want &= ~m;
+        for (; m; m &= m - 1)
+            own[__builtin_ctz(m)] = r;
+        if (!want)
+            break;
     }
-    return NULL;
 }
 
 /* In place of FUN_00407EC9 (all of it): adds a primitive to a drawing list. */
@@ -2146,6 +2169,33 @@ static void ExactDelta(int x, int y, float *dx, float *dy)
         *dy = (float)(e->dy[a] + bt * (e->dy[b] - e->dy[a]));
 }
 
+/* h * W_ONE * FINE / z truncated, at least 1; z > 0. The dividend is under 2^53, so the double quotient truncates to
+ * the integer one (as in MulDivTrunc), without the 64-bit division's library call. */
+__attribute__((noinline, target("sse2"))) static int DepthOver(int h, int z)
+{
+    int w = _mm_cvttsd_si32(_mm_div_sd(_mm_mul_sd(_mm_cvtsi32_sd(_mm_setzero_pd(), h),
+                                                  _mm_set_sd((double)W_ONE * FINE)),
+                                       _mm_cvtsi32_sd(_mm_setzero_pd(), z)));
+    return w < 1 ? 1 : w;
+}
+
+/* 1 if a vertex of "in" is not drawn where its view coordinates put it: behind the clipping plane, nearer than
+ * NearPlane (the near branch: its W is wrong too) or more than a subpixel off their projection. Truncated exactly as
+ * in doubles (see MulDivTrunc), without changing the FPU's rounding mode for every vertex. */
+__attribute__((noinline, target("sse2"))) static int Strays(const ClipList *in, const View *const *view, int ox,
+                                                            int oy)
+{
+    int i, zc = g_nearclip * FINE, zn = g_znear * FINE;
+    for (i = 0; i < in->n; i++) {
+        const int *v = in->v + i * 8;
+        const View *w = view[i];
+        if (w->v[2] < zc || w->v[2] < zn || abs(w->cx + MulDivTrunc(g_hx, w->v[0], w->v[2]) - (v[0] - ox)) > 1 ||
+            abs(w->cy + MulDivTrunc(g_hy, w->v[1], w->v[2]) - (v[1] - oy)) > 1)
+            return 1;
+    }
+    return 0;
+}
+
 /* The polygon to draw instead of "in", when one of its vertices is not drawn where it belongs; NULL to keep "in".
  * d0, d1: its vertices at the two ends of the quad's diagonal, -1 if it has none.
  * own: each vertex's own projection, or NULL; those vertices are looked up by screen point.
@@ -2177,24 +2227,23 @@ static ClipList *NearPolygon(const ClipList *in, const Record *const *own, int o
             return NULL;
     }
     ChooseViews(n, cand, count, view);
-    for (i = 0; i < n; i++) {
-        const int *v = in->v + i * 8;
-        for (k = 0; k < 3; k++)
-            p[i].p[k] = view[i]->v[k];
-        for (k = 0; k < 5; k++)
-            p[i].a[k] = v[3 + k];
-        front[i] = p[i].p[2] >= zc;
-        if (!front[i] || p[i].p[2] < (double)g_znear * FINE ||           /* near branch: its W is wrong too */ abs(view[i]->cx + (int)(g_hx * p[i].p[0] / p[i].p[2]) - (v[0] - ox)) > 1 ||
-            abs(view[i]->cy + (int)(g_hy * p[i].p[1] / p[i].p[2]) - (v[1] - oy)) > 1)
-            rebuild = 1;
-    }
+    rebuild = Strays(in, view, ox, oy);
     if (!rebuild) {
         for (i = 0; i < n; i++) {
-            w[i] = (int)((long long)*(volatile int *)PROJ_H * W_ONE * FINE / view[i]->v[2]);
-            if (w[i] < 1) w[i] = 1;
+            if (own[i] && !g_diag)                  /* its own projection's W is taken instead */
+                w[i] = 0;
+            else
+                w[i] = DepthOver(*(volatile int *)PROJ_H, view[i]->v[2]);
         }
         *known = 1;
         return NULL;
+    }
+    for (i = 0; i < n; i++) {
+        for (k = 0; k < 3; k++)
+            p[i].p[k] = view[i]->v[k];
+        for (k = 0; k < 5; k++)
+            p[i].a[k] = in->v[i * 8 + 3 + k];
+        front[i] = p[i].p[2] >= zc;
     }
 
     /* u, v as a whole polygon's: a cell's exact ones, else inset towards the polygon's centre, both before clipping
@@ -2294,9 +2343,9 @@ static int ClipEdge(const Corner *in, int n, int axis, int high, double bound, C
 }
 
 /* The ring's vertices "from" to "to", clipped to the screen; its closing edge is the diagonal if "diag". */
-static int ClipPiece(const ClipList *in, int from, int to, int diag, Corner *out)
+static int ClipPiece(const ClipList *in, int from, int to, int diag, unsigned int crossed, Corner *out)
 {
-    Corner tmp[RING_MAX];
+    Corner tmp[RING_MAX], *cur = out, *other = tmp;
     int i, k, n = 0;
     for (i = from;; i = (i + 1) % in->n) {
         for (k = 0; k < 8; k++)
@@ -2306,10 +2355,26 @@ static int ClipPiece(const ClipList *in, int from, int to, int diag, Corner *out
             break;
     }
     out[n - 1].diag = diag;
-    n = ClipEdge(out, n, 0, 0, g_clip[0], tmp);
-    n = ClipEdge(tmp, n, 1, 0, g_clip[1], out);
-    n = ClipEdge(out, n, 0, 1, g_clip[2], tmp);
-    return ClipEdge(tmp, n, 1, 1, g_clip[3], out);
+    /* only the edges some vertex is beyond ("crossed", bit per edge x0, y0, x1, y1): an edge nothing is beyond would
+     * copy the ring as it is, and cutting at one edge cannot take a vertex beyond another */
+    for (k = 0; k < 4 && n; k++)
+        if (crossed >> k & 1) {
+            Corner *swap = cur;
+            n = ClipEdge(cur, n, k & 1, k >> 1, g_clip[k], other);
+            cur = other;
+            other = swap;
+        }
+    if (cur != out)
+        memcpy(out, cur, n * sizeof *out);
+    return n;
+}
+
+/* floor(v + 0.5) as an int, without the library call: |v| stays far below 2^31. */
+static inline __attribute__((always_inline, target("sse2"))) int RoundHalfUp(double v)
+{
+    __m128d t = _mm_set_sd(v + 0.5);
+    int r = _mm_cvttsd_si32(t);
+    return r - _mm_comigt_sd(_mm_cvtsi32_sd(_mm_setzero_pd(), r), t);
 }
 
 static int DiagonalEdge(const Corner *ring, int n)
@@ -2344,25 +2409,33 @@ static double Side(const ClipList *in, int d0, int d1, int i)
  * first vertex: with an end of the clipped diagonal first, every triangle of the fan lies in one of the two pieces.
  * Each of its two clippers hands a polygon that is inside on from its last vertex, so the ring is given to them turned
  * back by two (a whole quad stays split from vertex 0 to 2 by that turn). */
-static ClipList *ScreenClip(const ClipList *in, int d0, int d1)
+__attribute__((target("sse2"))) static ClipList *ScreenClip(const ClipList *in, int d0, int d1)
 {
     static int out[BATCH_VERTS + 1][8];               /* the clipper reads one vertex before an empty list */
     static ClipList list;
     Corner a[RING_MAX], b[RING_MAX], ring[2 * RING_MAX];
     int i, j, k, na, nb = 0, m = 0;
+    unsigned int crossed = 0, beyond = 15;          /* the edges some vertex, and every vertex, is beyond */
 
     for (i = 0; i < in->n; i++) {
         const int *v = in->v + i * 8;
-        if (v[0] < g_clip[0] || v[1] < g_clip[1] || v[0] > g_clip[2] || v[1] > g_clip[3])
-            break;
+        unsigned int code = (unsigned int)(v[0] < g_clip[0]) | (unsigned int)(v[1] < g_clip[1]) << 1 |
+                            (unsigned int)(v[0] > g_clip[2]) << 2 | (unsigned int)(v[1] > g_clip[3]) << 3;
+        crossed |= code;
+        beyond &= code;
     }
-    if (i == in->n && (d0 < 0 || (d0 == 0 && in->n == 4)))
+    if (!crossed && (d0 < 0 || (d0 == 0 && in->n == 4)))
         return NULL;
+    if (beyond && in->n > 0) {                      /* all beyond one edge: nothing is left */
+        list.v = out[1];
+        list.n = 0;
+        return &list;
+    }
     if (d0 < 0)
-        na = ClipPiece(in, 0, in->n - 1, 0, a);
+        na = ClipPiece(in, 0, in->n - 1, 0, crossed, a);
     else {
-        na = ClipPiece(in, d0, d1, 1, a);
-        nb = ClipPiece(in, d1, d0, 1, b);
+        na = ClipPiece(in, d0, d1, 1, crossed, a);
+        nb = ClipPiece(in, d1, d0, 1, crossed, b);
     }
     i = DiagonalEdge(a, na);
     k = DiagonalEdge(b, nb);
@@ -2387,7 +2460,7 @@ static ClipList *ScreenClip(const ClipList *in, int d0, int d1)
         m = 0;
     for (i = 0; i < m; i++)
         for (k = 0; k < 8; k++)
-            out[i + 1][k] = (int)floor(ring[(i + 2) % m].c[k] + 0.5);
+            out[i + 1][k] = RoundHalfUp(ring[(i + 2) % m].c[k]);
     list.v = out[1];
     list.n = (short)m;
     return &list;
@@ -2445,7 +2518,14 @@ static void LogMissed(const ClipList *in, int ox, int oy, int missed, int site)
 /* W of a point drawn by the near branch (at NearPlane, not at its depth): such polygons get no depth. */
 static int NearBranchW(void)
 {
-    return (int)((long long)*(volatile int *)PROJ_H * W_ONE / g_znear);
+    static int h_last, z_last, w;
+    int h = *(volatile int *)PROJ_H;
+    if (h != h_last || g_znear != z_last) {      /* a 64-bit division: once, not for every polygon */
+        h_last = h;
+        z_last = g_znear;
+        w = (int)((long long)h * W_ONE / g_znear);
+    }
+    return w;
 }
 
 /* Before the renderer clips a textured polygon: u and v become u * W, v * W (one W for all if a vertex has no depth),
@@ -2463,6 +2543,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
         int ox = *(short *)(g_r3 + R3_OFS_X), oy = *(short *)(g_r3 + R3_OFS_X + 4);
         int w[4] = {0}, seen[4], i, d0 = -1, d1 = -1, missed = 0, ambiguous = 0, known = 0;
         const Record *own[4] = {0};
+        unsigned int key[4];
         ClipList *poly, *clipped;
         int car = g_diag;                             /* TEMP diagnostic */
         for (i = 0; car && i < in->n; i++)
@@ -2470,11 +2551,11 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
         if (car)
             g_carlog.export[site == 0x1417 ? 0 : site == 0x195A ? 1 : site == 0x1E54 ? 2 : 3]++;
         part = PStart();
-        for (i = 0; i < in->n; i++) {
-            own[i] = OwnRecord(g_prim, DepthKey(in->v[i * 8] - ox, in->v[i * 8 + 1] - oy));
-            if (g_diag)
-                CountOwn(own[i], DepthKey(in->v[i * 8] - ox, in->v[i * 8 + 1] - oy));
-        }
+        for (i = 0; i < in->n; i++)
+            key[i] = DepthKey(in->v[i * 8] - ox, in->v[i * 8 + 1] - oy);
+        OwnRecords(g_prim, in->n, key, own);
+        for (i = 0; g_diag && i < in->n; i++)
+            CountOwn(own[i], key[i]);
         PEnd(P_OWN, part);
         g_carpoly = g_exactcars && AddedByCar(g_prim);
         part = PStart();
@@ -2488,8 +2569,8 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
             else g_behind++;
         } else {
             for (i = 0; i < in->n; i++) {
-                int *v = in->v + i * 8;
-                w[i] = DepthGet(DepthKey(v[0] - ox, v[1] - oy));
+                /* the table only where nothing better is known (and for the TEMP counters) */
+                w[i] = g_diag || (!known && !own[i]) ? DepthGet(key[i]) : 0;
                 if (known) {                          /* the depth of this polygon's own point */
                     if (!w[i]) g_resolved++;
                     w[i] = seen[i];
@@ -2615,13 +2696,16 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClipPlain(ClipList *in,
     if (g_in3d && in->n > 0 && in->n <= 4) {
         int ox = *(short *)(g_r3 + R3_OFS_X), oy = *(short *)(g_r3 + R3_OFS_X + 4);
         int wnear = NearBranchW(), i;
+        unsigned int key[4];
+        const Record *own[4];
+        for (i = 0; i < in->n; i++)
+            key[i] = DepthKey(in->v[i * 8] - ox, in->v[i * 8 + 1] - oy);
+        OwnRecords(g_prim, in->n, key, own);
         for (i = 0; i < in->n; i++) {
             int *v = in->v + i * 8;
-            unsigned int key = DepthKey(v[0] - ox, v[1] - oy);
-            const Record *own = OwnRecord(g_prim, key);
-            int w = own ? (int)own->w : DepthGet(key);
+            int w = own[i] ? (int)own[i]->w : DepthGet(key[i]);
             if (g_diag)
-                CountOwn(own, key);
+                CountOwn(own[i], key[i]);
             if (w <= 0 || w >= wnear)
                 break;
             v[2] = w;
@@ -2673,11 +2757,10 @@ static void DepthState(int func, int mask)
  * must if a later one, j, could be rejected by it: they overlap on screen with area and somewhere i's depth can be
  * more than DEPTH_TOLERANCE times j's. The batch is walked from its last polygon to its first, the later ones filed by
  * screen tiles. The renderer draws the batch in order (its loop at 0x5037). */
-#define ZT_SHIFT      6                 /* tiles of 64 pixels */
-#define ZT_W          128
-#define ZT_H          64
-#define ZT_NODES      65536
-#define ZT_FULL       (-2)              /* a tile with more polygons than there are nodes: assume the worst */
+#define ZT_SHIFT      5                 /* tiles of 32 pixels */
+#define ZT_W          64
+#define ZT_H          48
+#define ZT_WORDS      ((R3_MAX_POLYS + 31) / 32)
 /* depths are interpolated and rounded: a margin of 0.2% and one step of the 16-bit buffer */
 #define ZT_HIDES(hi, lo) ((hi) * 1.002f + 1.0f > (lo) * DEPTH_TOLERANCE)
 
@@ -2688,38 +2771,51 @@ static int g_zskip;                     /* INI DepthSkip */
 static int g_zplanned;                  /* g_zdue is this batch's */
 static unsigned short g_zdue[R3_MAX_POLYS];       /* the first polygon that needs polygon i's depth written */
 static ZBox g_zbox[R3_MAX_POLYS];
-static int g_zhead[ZT_H][ZT_W];
-static float g_ztlo[ZT_H][ZT_W];        /* the farthest depth filed in the tile */
-static struct { int poly, next; } g_znode[ZT_NODES];
+/* Each tile: a bit per later polygon filed in it, its farthest depth, and the lowest word of the bits set up so far
+ * (the words are cleared as the batch reaches down to them, so that nothing is cleared for empty tiles) */
+static unsigned int g_zbits[ZT_H * ZT_W][ZT_WORDS];
+static int g_zlow[ZT_H * ZT_W];
+static float g_ztlo[ZT_H * ZT_W];
 
 /* 1 if the two polygons share no area: their vertices lie apart along the normal of one of their edges. Positions are
- * the snapped ones (1/16 pixel), so the products are exact. */
-static int Apart(const unsigned char *a, int na, const unsigned char *b, int nb)
+ * the snapped ones (1/16 pixel), so the products are exact. Two vertices at a time. */
+__attribute__((target("sse2"))) static int Apart(const unsigned char *a, int na, const unsigned char *b, int nb)
 {
-    int side, e, i;
+    __m128d x[2][BATCH_VERTS / 2], y[2][BATCH_VERTS / 2];
+    int side, e, i, n[2] = {na, nb};
     for (side = 0; side < 2; side++) {
         const unsigned char *p = side ? b : a;
-        int n = side ? nb : na;
-        for (e = 0; e < n; e++) {
+        for (i = 0; i < n[side]; i += 2) {           /* an odd count repeats its last vertex */
+            const float *u = (const float *)(p + i * R3_VSTRIDE);
+            const float *v = (const float *)(p + (i + 1 < n[side] ? i + 1 : i) * R3_VSTRIDE);
+            x[side][i / 2] = _mm_set_pd(v[0], u[0]);
+            y[side][i / 2] = _mm_set_pd(v[1], u[1]);
+        }
+    }
+    for (side = 0; side < 2; side++) {
+        const unsigned char *p = side ? b : a;
+        for (e = 0; e < n[side]; e++) {
             const float *u = (const float *)(p + e * R3_VSTRIDE);
-            const float *v = (const float *)(p + (e + 1) % n * R3_VSTRIDE);
+            const float *v = (const float *)(p + (e + 1 < n[side] ? e + 1 : 0) * R3_VSTRIDE);
             double nx = (double)u[1] - v[1], ny = (double)v[0] - u[0];
-            double a0 = 1e300, a1 = -1e300, b0 = 1e300, b1 = -1e300;
+            __m128d mx, my, lo[2], hi[2];
+            int s;
             if (nx == 0.0 && ny == 0.0)
                 continue;
-            for (i = 0; i < na; i++) {
-                const float *q = (const float *)(a + i * R3_VSTRIDE);
-                double d = nx * q[0] + ny * q[1];
-                if (d < a0) a0 = d;
-                if (d > a1) a1 = d;
+            mx = _mm_set1_pd(nx);
+            my = _mm_set1_pd(ny);
+            for (s = 0; s < 2; s++) {
+                lo[s] = _mm_set1_pd(1e300);
+                hi[s] = _mm_set1_pd(-1e300);
+                for (i = 0; i < (n[s] + 1) / 2; i++) {
+                    __m128d d = _mm_add_pd(_mm_mul_pd(mx, x[s][i]), _mm_mul_pd(my, y[s][i]));
+                    lo[s] = _mm_min_pd(lo[s], d);
+                    hi[s] = _mm_max_pd(hi[s], d);
+                }
+                lo[s] = _mm_min_sd(lo[s], _mm_unpackhi_pd(lo[s], lo[s]));
+                hi[s] = _mm_max_sd(hi[s], _mm_unpackhi_pd(hi[s], hi[s]));
             }
-            for (i = 0; i < nb; i++) {
-                const float *q = (const float *)(b + i * R3_VSTRIDE);
-                double d = nx * q[0] + ny * q[1];
-                if (d < b0) b0 = d;
-                if (d > b1) b1 = d;
-            }
-            if (a1 <= b0 || b1 <= a0)
+            if (_mm_comile_sd(hi[0], lo[1]) || _mm_comile_sd(hi[1], lo[0]))
                 return 1;
         }
     }
@@ -2732,17 +2828,55 @@ static int ZTile(float v, int count)
     return t < 0 ? 0 : t >= count ? count - 1 : t;
 }
 
+/* The first polygon after i that could be rejected by it, or ZT_NEVER: the tiles of i's box give the later polygons
+ * that share one, each looked at once, in drawing order. */
+static int DepthDue(const unsigned char *batch, int i, int n, int top, int tx0, int ty0, int tx1, int ty1)
+{
+    static const unsigned int *bits[ZT_H * ZT_W];
+    static int low[ZT_H * ZT_W];
+    const unsigned char *v = batch + i * R3_STRIDE + 4;
+    const ZBox *b = &g_zbox[i];
+    int x, y, k, t, w, first = (i + 1) >> 5, lowest = top + 1;
+    for (t = 0, y = ty0; y <= ty1; y++)
+        for (x = tx0; x <= tx1; x++) {
+            int at = y * ZT_W + x;
+            if (g_zlow[at] > top || !ZT_HIDES(b->hi, g_ztlo[at]))
+                continue;
+            bits[t] = g_zbits[at];
+            low[t] = g_zlow[at];
+            if (low[t] < lowest)
+                lowest = low[t];
+            t++;
+        }
+    for (w = lowest > first ? lowest : first; w <= top; w++) {
+        unsigned int m = 0;
+        for (k = 0; k < t; k++)
+            if (low[k] <= w)
+                m |= bits[k][w];
+        if (w == (i + 1) >> 5)
+            m &= ~0u << ((i + 1) & 31);
+        for (; m; m &= m - 1) {
+            int j = w * 32 + __builtin_ctz(m);
+            const ZBox *o = &g_zbox[j];
+            if (ZT_HIDES(b->hi, o->lo) && b->x0 < o->x1 && o->x0 < b->x1 && b->y0 < o->y1 && o->y0 < b->y1 &&
+                (n < 3 || g_zn[j] < 3 || !Apart(v, n, batch + j * R3_STRIDE + 4, g_zn[j])))
+                return j;
+        }
+    }
+    return ZT_NEVER;
+}
+
 static void DepthPlan(const unsigned char *batch, const int *abr, unsigned int count)
 {
-    int i, j, k, x, y, nodes = 0;
-    for (y = 0; y < ZT_H; y++)
-        for (x = 0; x < ZT_W; x++) {
-            g_zhead[y][x] = -1;
-            g_ztlo[y][x] = 1e30f;
-        }
+    int i, k, x, y, top = count ? (int)(count - 1) >> 5 : 0;
+    for (i = 0; i < ZT_H * ZT_W; i++) {
+        g_zlow[i] = top + 1;
+        g_ztlo[i] = 1e30f;
+    }
     for (i = (int)count - 1; i >= 0; i--) {
         const unsigned char *v = batch + i * R3_STRIDE + 4;
-        int n = g_zn[i], tx0, ty0, tx1, ty1, due = ZT_NEVER;
+        int n = g_zn[i], tx0, ty0, tx1, ty1, word = i >> 5;
+        unsigned int bit = 1u << (i & 31);
         ZBox *b = &g_zbox[i];
         g_zdue[i] = ZT_NEVER;
         if (!n)
@@ -2765,45 +2899,16 @@ static void DepthPlan(const unsigned char *batch, const int *abr, unsigned int c
         }
         tx0 = ZTile(b->x0, ZT_W); tx1 = ZTile(b->x1, ZT_W);
         ty0 = ZTile(b->y0, ZT_H); ty1 = ZTile(b->y1, ZT_H);
-        if (!abr[i] && !(*(const float *)(v + GV_A) < 254.0f)) {         /* opaque: who needs its depth first? */
-            for (y = ty0; y <= ty1 && due > i + 1; y++)
-                for (x = tx0; x <= tx1 && due > i + 1; x++) {
-                    if (g_zhead[y][x] == ZT_FULL) {
-                        due = i + 1;
-                        break;
-                    }
-                    if (!ZT_HIDES(b->hi, g_ztlo[y][x]))
-                        continue;
-                    /* a tile's polygons were filed from the last one: from its head they come in drawing order */
-                    for (k = g_zhead[y][x]; k >= 0; k = g_znode[k].next) {
-                        const ZBox *o;
-                        j = g_znode[k].poly;
-                        if (j >= due)
-                            break;
-                        o = &g_zbox[j];
-                        if (ZT_HIDES(b->hi, o->lo) && b->x0 < o->x1 && o->x0 < b->x1 && b->y0 < o->y1 &&
-                            o->y0 < b->y1 && (n < 3 || g_zn[j] < 3 || !Apart(v, n, batch + j * R3_STRIDE + 4, g_zn[j]))) {
-                            due = j;
-                            break;
-                        }
-                    }
-                }
-            g_zdue[i] = (unsigned short)due;
-        }
+        if (!abr[i] && !(*(const float *)(v + GV_A) < 254.0f))           /* opaque: who needs its depth first? */
+            g_zdue[i] = (unsigned short)DepthDue(batch, i, n, top, tx0, ty0, tx1, ty1);
         for (y = ty0; y <= ty1; y++)
             for (x = tx0; x <= tx1; x++) {
-                if (b->lo < g_ztlo[y][x])
-                    g_ztlo[y][x] = b->lo;
-                if (g_zhead[y][x] == ZT_FULL)
-                    continue;
-                if (nodes == ZT_NODES) {
-                    g_zhead[y][x] = ZT_FULL;
-                    g_ztlo[y][x] = 0.0f;
-                    continue;
-                }
-                g_znode[nodes].poly = i;
-                g_znode[nodes].next = g_zhead[y][x];
-                g_zhead[y][x] = nodes++;
+                int at = y * ZT_W + x;
+                while (g_zlow[at] > word)
+                    g_zbits[at][--g_zlow[at]] = 0;
+                g_zbits[at][word] |= bit;
+                if (b->lo < g_ztlo[at])
+                    g_ztlo[at] = b->lo;
             }
     }
 }
@@ -4065,6 +4170,7 @@ static void SwitchBank(int bank)
     g_seq = seq[bank];
     g_depth = g_depth_bank[bank];
     g_view = g_view_bank[bank];
+    g_vtag = g_vtag_bank[bank];
     g_rec = g_rec_bank[bank];
     g_added = g_added_bank[bank];
     g_cell = g_cell_bank[bank];
