@@ -191,16 +191,16 @@
  *
  * Interpolation (FrameRate, only with NativeFPS = 60). Each tick in a step's time gets a frame: the step's own at its
  * start (alpha 0), and at any other place one rendered for real with the camera and the cars that fraction of the way
- * between the last two steps' drawn poses. A step whose start has no tick is not drawn by the game (at 75, three
- * steps of four: all their frames are intermediate ones). The game draws a step's frame and shows it at the next step
+ * between the last two steps' drawn poses. A step whose start has no tick is not drawn by the game (at 75, three steps
+ * of four: all their frames are intermediate ones). The game draws a step's frame and shows it at the next step
  * (PutDispEnv, right after the limiter), so the time in between is free for them and no delay is added. At the
  * limiter's return (the three calls in FUN_00407F8E), with the next step's frame already built: the finished frame is
  * shown, and for each intermediate one the game's data goes back to what it was when that step's scene building
  * started (so every counter, particle, sprite animation and random number is the same), the three 3D builders run
  * again (sky, world, effects) with the poses in between into the other buffer's ordering table and primitives, the
- * list is walked as the game does, the game's data is put back, and the step's own 2D list (HUD, pop-ups) is walked
- * as it is. Sounds are not started again. Races only: menus, pause, split screen, network games and camera cuts show
- * the step's own frames.
+ * list is walked as the game does, the game's data is put back, and the step's own 2D list (HUD, pop-ups) is walked as
+ * it is. Sounds are not started again. In the hub world, races and levels only: menus, pause, split screen, network
+ * games and camera cuts show the step's own frames.
  *
  * Pacing. Times from the moment a step falls due (16.7 ms apart at 60): a tick at place p of the step is due p / fps
  * of a step later. With the render thread each swap carries its time and that thread holds it until then, while the
@@ -267,6 +267,17 @@
  * the CD is paused and resumed through MCI. The menu counts as open while its item is not 0 and its frame ran in one
  * of the last steps (the item can stay set when a level is left from it).
  *
+ * Diagnostics (BuggyTweaks.log, next to the mod; rewritten at each start). Besides what was patched, it gets every
+ * message box the game shows, and a report when the game crashes: an exception that nobody handled (not the ones Wine
+ * or the game raise and catch on their own), with its address as module+offset, the registers and the return addresses
+ * on the stack; two reports at most.
+ *
+ * Profiler (only in "make PROFILE=1", which defines BT_PROFILE; the normal build has none of it). INI Profile = 1
+ * writes the mod's times of every frame longer than 17.5 ms and a summary per second; 2 also times every projection,
+ * which slows the game by itself; 3 is 1 plus a sampler that stops the main thread about every millisecond and writes
+ * where the time of each slow step went ("PROF spike" lines) and where slow steps differ from normal ones ("PROF run"
+ * lines). 0 or no key: off.
+ *
  * Credits. src/stb_vorbis.c is Sean Barrett's Ogg Vorbis decoder (https://github.com/nothings/stb), public domain or
  * MIT (its licence is at the end of the file), unchanged. It is compiled on its own, without warnings and outside the
  * unreachable-code check, which is about the mod's calls through the game's addresses. */
@@ -283,7 +294,7 @@
 #define STB_VORBIS_NO_PUSHDATA_API
 #include "stb_vorbis.c"
 
-#define VERSION "0.15.1"
+#define VERSION "1.0"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -306,7 +317,9 @@ static void Log(const char *fmt, ...)
     fclose(f);
 }
 
-/* TEMP lines are kept in memory and written once a second (from Timing), so that logging does not stall frames. */
+#ifdef BT_PROFILE
+/* The profiler's lines are kept in memory and written once a second (from Timing), so that logging does not stall
+ * frames. */
 #define TLOG_SIZE     (1 << 18)
 static char g_tlog[TLOG_SIZE];
 static unsigned int g_tlen;
@@ -337,13 +350,18 @@ static void TLog(const char *fmt, ...)
     if (!g_tbuffered)
         TFlush();
 }
+#else
+static inline void TFlush(void) {}
+#endif
 
-/* TEMP crash report: the first access violations (first chance), with the module, registers, field of view and the
- * stack's return addresses into bug.exe, r_3dfx2.dll and the mod. */
+/* Crash report (see Diagnostics at the top): what only an exception nobody handled reaches, with the module,
+ * registers, field of view and the stack's return addresses. */
 static int g_fov;
 static unsigned int g_rt_head, g_rt_tail;
 static int g_rt_sleeping, g_rt_waiting;
 static DWORD g_rt_owner;
+static LPTOP_LEVEL_EXCEPTION_FILTER g_next_filter;   /* the filter that was there before */
+
 static const char *ModName(DWORD a, DWORD *base)
 {
     static char n[MAX_PATH];
@@ -357,51 +375,52 @@ static const char *ModName(DWORD a, DWORD *base)
     return strrchr(n, '\\') ? strrchr(n, '\\') + 1 : n;
 }
 
-static LONG CALLBACK CrashReport(EXCEPTION_POINTERS *e)
+static LONG WINAPI CrashReport(EXCEPTION_POINTERS *e)
 {
     static volatile LONG count;
+    const EXCEPTION_RECORD *r = e->ExceptionRecord;
     CONTEXT *c = e->ContextRecord;
     DWORD base, *sp, i, n = 0;
     const char *mod;
-    if (e->ExceptionRecord->ExceptionCode == 0x406D1388u || InterlockedIncrement(&count) > 6)
-        return EXCEPTION_CONTINUE_SEARCH;
-    Log("TEMP exception %#lx at %#lx, flags %#lx, %lu parameters", (unsigned long)e->ExceptionRecord->ExceptionCode,
-        (unsigned long)(UINT_PTR)e->ExceptionRecord->ExceptionAddress, (unsigned long)e->ExceptionRecord->ExceptionFlags,
-        (unsigned long)e->ExceptionRecord->NumberParameters);
-    mod = ModName(c->Eip, &base);
-    TFlush();
-    Log("TEMP crash: access violation (%s %#lx) at %#lx = %s+%#lx, thread %lu, field of view %d (0 = auto)",
-        e->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading",
-        (unsigned long)e->ExceptionRecord->ExceptionInformation[1], (unsigned long)c->Eip, mod,
-        (unsigned long)(c->Eip - base), GetCurrentThreadId(), g_fov);
-    Log("  ring: head %u tail %u (%u queued), render thread waiting %d sleeping %d, owner thread %lu",
-        g_rt_head, g_rt_tail, g_rt_head - g_rt_tail, g_rt_waiting, g_rt_sleeping, g_rt_owner);
-    Log("  eax %08lx ebx %08lx ecx %08lx edx %08lx esi %08lx edi %08lx ebp %08lx esp %08lx",
-        c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, c->Esp);
-    sp = (DWORD *)(UINT_PTR)c->Esp;
-    for (i = 0; i < 1024 && n < 40; i++) {
-        DWORD v;
-        if (IsBadReadPtr(sp + i, 4)) break;
-        v = sp[i];
-        if (i < 12 || (v >= 0x401000 && v < 0x4A0000) || ((mod = ModName(v, &base)) && base && v - base >= 0x1000 &&
-                v - base < 0x400000)) {
-            mod = ModName(v, &base);
-            Log("  [esp+%#lx] %08lx %s+%#lx", (unsigned long)(i * 4), (unsigned long)v, mod, (unsigned long)(v - base));
-            n++;
+    if (InterlockedIncrement(&count) <= 2) {
+        TFlush();
+        mod = ModName(c->Eip, &base);
+        Log("Crash: exception %#lx at %#lx = %s+%#lx, thread %lu, field of view %d (0 = auto)",
+            (unsigned long)r->ExceptionCode, (unsigned long)c->Eip, mod, (unsigned long)(c->Eip - base),
+            GetCurrentThreadId(), g_fov);
+        if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2)
+            Log("  access violation %s %#lx", r->ExceptionInformation[0] ? "writing" : "reading",
+                (unsigned long)r->ExceptionInformation[1]);
+        Log("  ring: head %u tail %u (%u queued), render thread waiting %d sleeping %d, owner thread %lu",
+            g_rt_head, g_rt_tail, g_rt_head - g_rt_tail, g_rt_waiting, g_rt_sleeping, g_rt_owner);
+        Log("  eax %08lx ebx %08lx ecx %08lx edx %08lx esi %08lx edi %08lx ebp %08lx esp %08lx",
+            c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, c->Esp);
+        sp = (DWORD *)(UINT_PTR)c->Esp;
+        for (i = 0; i < 1024 && n < 40; i++) {
+            DWORD v;
+            if (IsBadReadPtr(sp + i, 4)) break;
+            v = sp[i];
+            if (i < 12 || (v >= 0x401000 && v < 0x4A0000) || ((mod = ModName(v, &base)) && base && v - base >= 0x1000 &&
+                    v - base < 0x400000)) {
+                mod = ModName(v, &base);
+                Log("  [esp+%#lx] %08lx %s+%#lx", (unsigned long)(i * 4), (unsigned long)v, mod,
+                    (unsigned long)(v - base));
+                n++;
+            }
         }
     }
-    return EXCEPTION_CONTINUE_SEARCH;
+    return g_next_filter ? g_next_filter(e) : EXCEPTION_CONTINUE_SEARCH;
 }
 
-/* TEMP profiler (INI Profile = 1): the time the mod's work takes in each frame, in processor time stamps (read in a
- * few nanoseconds, integer only), turned into ms with QueryPerformanceCounter over the same frame. A line for each
- * frame longer than PROF_SLOW_MS, and one summary a second. Sections are inclusive: "walk" holds preclip, which holds
- * near, screen and own. The i* sections are the intermediate frame's parts (iproj and ipreclip: its share of proj and
- * preclip, inside isky/iworld/ifx and idraw). Profile = 2 also times every projection (proj, sub, record, iproj),
- * which by itself costs a millisecond or more per frame; with 1 those read 0. The g* sections are the game's part of a
- * step: ghead from the limiter's return to the scene building (its flip, the step's frame drawn, the logic), gbuild
- * the building, gtail from there to the limiter. */
-#define PROF_SLOW_MS  17.5
+/* Profiler (only in a build made with "make PROFILE=1", INI Profile = 1): the time the mod's work takes in each
+ * frame, in processor time stamps (read in a few nanoseconds, integer only), turned into ms with
+ * QueryPerformanceCounter over the same frame. A line for each frame longer than PROF_SLOW_MS, and one summary a
+ * second. Sections are inclusive: "walk" holds preclip, which holds near, screen and own. The i* sections are the
+ * intermediate frame's parts (iproj and ipreclip: its share of proj and preclip, inside isky/iworld/ifx and idraw).
+ * Profile = 2 also times every projection (proj, sub, record, iproj), which by itself costs a millisecond or more
+ * per frame; with 1 those read 0. The g* sections are the game's part of a step: ghead from the limiter's return to
+ * the scene building (its flip, the step's frame drawn, the logic), gbuild the building, gtail from there to the
+ * limiter. The section and phase names exist in every build; without the profiler the calls below do nothing. */
 enum { P_DRAW3D, P_WALK, P_PRECLIP, P_NEAR, P_SCREEN, P_OWN, P_FINISH, P_PROJ, P_RECORD, P_SUB, P_FINE, P_CAM, P_CARS,
        P_BATCH, P_ZPLAN, P_ZPASS, P_ZCLEAR, P_INTER, P_STATE, P_WAIT, P_SAVE, P_IFLIP, P_IRENDER, P_ISWAPIN, P_ISKY,
        P_IWORLD, P_IFX, P_IDRAW, P_I2D, P_IPRES, P_ISWAPOUT, P_IPROJ, P_IPRECLIP, P_GHEAD, P_GBUILD, P_GTAIL, P_SORT,
@@ -411,6 +430,16 @@ enum { P_DRAW3D, P_WALK, P_PRECLIP, P_NEAR, P_SCREEN, P_OWN, P_FINISH, P_PROJ, P
 enum { V_LAG, V_SLOT, V_IEST, V_MEST, V_GAP, V_QKB, V_QFRAMES, V_RGAP, V_N };
 enum { C_POLYS, C_PROJ, C_NEAR, C_SCREEN, C_CELLS, C_ZDRAW, C_ZWRITE, C_ZSKIP, C_ZFLUSH, C_INTER, C_SKIP, C_LATE,
        C_LONG, C_GLDRAW, C_GLTEX, C_GLMODE, C_GLSTATE, C_TEXIN, C_QCALLS, C_QSYNC, C_QPACE, C_N };
+/* what the main thread is doing, for the sampler */
+enum { PH_OTHER, PH_LIMIT, PH_DECIDE, PH_WAIT, PH_FLIP, PH_WALK, PH_PRECLIP, PH_BATCH, PH_ZPLAN, PH_ZPASS, PH_2D,
+       PH_LOGIC, PH_SAVE, PH_SCENE, PH_TAIL, PH_SWAP, PH_PRESENT, PH_N };
+static volatile int g_in_between;    /* the frame being rendered is an intermediate one */
+static int g_hide_draw;              /* the step being run is not shown: its own lists are not drawn (FrameWait) */
+static int g_hide_flip;              /* and the game's flip that follows this limiter call shows nothing */
+static unsigned long long g_mark;    /* where the game's current section (g*) began */
+
+#ifdef BT_PROFILE
+#define PROF_SLOW_MS  17.5
 static const char *const g_pname[P_N + V_N] = {"draw3d", "walk", "preclip", "near", "screen", "own", "finish", "proj",
                                          "record", "sub", "fine", "cam", "cars", "batch", "zplan", "zpass", "zclear",
                                          "inter", "state", "wait", "save", "iflip", "irender", "iswapin",
@@ -426,7 +455,6 @@ static int g_profile;
 static unsigned long long g_pt[P_N];
 static unsigned int g_pc[C_N];
 static double g_pv[V_N];
-static unsigned long long g_mark;   /* where the game's current section (g*) began */
 
 static inline unsigned long long PStart(void) { return g_profile ? __rdtsc() : 0; }
 static inline void PEnd(int id, unsigned long long since) { if (g_profile) g_pt[id] += __rdtsc() - since; }
@@ -444,7 +472,7 @@ static inline void PLap(int id, unsigned long long *since)
     }
 }
 
-/* TEMP spike sampler (INI Profile = 3, on top of Profile = 1): a watchdog thread stops the game's main thread about
+/* Spike sampler (INI Profile = 3, on top of Profile = 1): a watchdog thread stops the game's main thread about
  * every millisecond, takes EIP and a copy of its stack, lets it go and only then picks the return addresses out of the
  * copy (nothing that could need a lock the stopped thread holds is done while it is stopped). The samples of each step
  * are summed up when the step ends: a block of lines for every slow step (busy over SPIKE_BUSY_MS or no intermediate
@@ -460,16 +488,13 @@ static inline void PLap(int id, unsigned long long *since)
 #define SPIKE_STACKS    2048u        /* a power of two */
 #define SPIKE_INTER     0x80         /* phase flag: inside RenderBetween */
 
-enum { PH_OTHER, PH_LIMIT, PH_DECIDE, PH_WAIT, PH_FLIP, PH_WALK, PH_PRECLIP, PH_BATCH, PH_ZPLAN, PH_ZPASS, PH_2D,
-       PH_LOGIC, PH_SAVE, PH_SCENE, PH_TAIL, PH_SWAP, PH_PRESENT, PH_N };
+static volatile int g_phase;         /* what the main thread is doing (PH_*) */
+static inline int Phase(int p) { int old = g_phase; g_phase = p; return old; }
+static inline void SetPhase(int p) { g_phase = p; }
+
 static const char *const g_phname[PH_N] = {"other", "limiter", "decide", "wait", "flip", "draw-walk", "preclip",
                                           "batch", "zplan", "zpass", "2d", "logic+rest", "state-save", "scene",
                                           "tail", "state-swap", "present"};
-static volatile int g_phase;         /* what the main thread is doing (PH_*) */
-static volatile int g_in_between;    /* and whether it is for an intermediate frame */
-static int g_hide_draw;              /* the step being run is not shown: its own lists are not drawn (FrameWait) */
-static int g_hide_flip;              /* and the game's flip that follows this limiter call shows nothing */
-static inline int Phase(int p) { int old = g_phase; g_phase = p; return old; }
 
 typedef struct { unsigned int eip, ret[SPIKE_FRAMES]; unsigned char phase, n; } Sample;
 typedef struct {
@@ -649,11 +674,11 @@ static void SpikeStart(void)
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main_thread, 0, FALSE,
                          DUPLICATE_SAME_ACCESS) ||
         !(g_sampler = CreateThread(NULL, 0, SpikeWatch, NULL, 0, NULL))) {
-        Log("TEMP sampler: could not start (error %lu)", GetLastError());
+        Log("PROF sampler: could not start (error %lu)", GetLastError());
         return;
     }
     SetThreadPriority(g_sampler, THREAD_PRIORITY_HIGHEST);
-    Log("TEMP sampler: sampling thread %lu", GetCurrentThreadId());
+    Log("PROF sampler: sampling thread %lu", GetCurrentThreadId());
 }
 
 /* "module+offset" (bug.exe: its address), with the nearest export before it for system modules. */
@@ -776,7 +801,7 @@ static void TopText(unsigned int number, const char *what, const unsigned int *v
         for (j = 0; j < n; j++)
             if (v[j] == v[best]) used[j] = 1;
     }
-    TLog("TEMP spike %u %s:%s", number, what, line);
+    TLog("PROF spike %u %s:%s", number, what, line);
 }
 
 static void SpikeBlock(unsigned int number, unsigned int from, int n, double frame, double busy, int skipped)
@@ -786,7 +811,7 @@ static void SpikeBlock(unsigned int number, unsigned int from, int n, double fra
     char line[1200];
     int i, j, k, at = 0, run = 0;
     if (n > SPIKE_STEP_MAX) n = SPIKE_STEP_MAX;
-    TLog("TEMP spike %u t %lu busy %.2f frame %.2f intermediate %s samples %d", number, (unsigned long)GetTickCount(),
+    TLog("PROF spike %u t %lu busy %.2f frame %.2f intermediate %s samples %d", number, (unsigned long)GetTickCount(),
          busy, frame, skipped ? "SKIPPED" : "shown", n);
     line[0] = 0;
     for (i = 0; i < n && at < (int)sizeof line; i++) {
@@ -798,7 +823,7 @@ static void SpikeBlock(unsigned int number, unsigned int from, int n, double fra
                        g_phname[p & (SPIKE_INTER - 1)], run);
         run = 0;
     }
-    TLog("TEMP spike %u timeline:%s", number, line);
+    TLog("PROF spike %u timeline:%s", number, line);
     for (i = 0; i < n; i++) {
         const Sample *s = &g_ring[(from + i) % SPIKE_RING];
         int idle = (s->phase & (SPIKE_INTER - 1)) == PH_WAIT;
@@ -825,7 +850,7 @@ static void SpikeBlock(unsigned int number, unsigned int from, int n, double fra
             break;
         a = &g_ring[(from + best) % SPIKE_RING];
         StackText(a, line, sizeof line);
-        TLog("TEMP spike %u stack %dx %s", number, most, line);
+        TLog("PROF spike %u stack %dx %s", number, most, line);
         for (j = n - 1; j >= 0; j--) {
             b = &g_ring[(from + j) % SPIKE_RING];
             if (b->phase == a->phase && GameFrame(b) == GameFrame(a)) used[j] = 1;
@@ -866,7 +891,7 @@ static void RunTable(const char *what, const Count *table, int want)
     char w[112];
     int i, n = Worst(table, SPIKE_TABLE, sizeof *table, best, want);
     for (i = 0; i < n; i++)
-        TLog("TEMP run %s %+.3f ms/step (slow %.3f normal %.3f) %s", what, Excess(best[i]->n), PerStep(best[i]->n[1], 1),
+        TLog("PROF run %s %+.3f ms/step (slow %.3f normal %.3f) %s", what, Excess(best[i]->n), PerStep(best[i]->n[1], 1),
              PerStep(best[i]->n[0], 0), Where(best[i]->key, w, sizeof w));
 }
 
@@ -879,7 +904,7 @@ static void SpikeRun(void)
     int i, k, n;
     if (!samples)
         return;
-    TLog("TEMP run t %lu steps slow %u (frame %.2f busy %.2f) normal %u (frame %.2f busy %.2f), a sample every %.2f ms, "
+    TLog("PROF run t %lu steps slow %u (frame %.2f busy %.2f) normal %u (frame %.2f busy %.2f), a sample every %.2f ms, "
          "%u dropped", (unsigned long)GetTickCount(), g_run_steps[1],
          g_run_steps[1] ? g_run_ms[1] / g_run_steps[1] : 0.0, g_run_steps[1] ? g_run_busy[1] / g_run_steps[1] : 0.0,
          g_run_steps[0], g_run_steps[0] ? g_run_ms[0] / g_run_steps[0] : 0.0,
@@ -898,7 +923,7 @@ static void SpikeRun(void)
         if (top < 0)
             break;
         used[top] = 1;
-        TLog("TEMP run phase %+.3f ms/step (slow %.3f normal %.3f) %s%s", most, PerStep(g_run_phase[1][top], 1),
+        TLog("PROF run phase %+.3f ms/step (slow %.3f normal %.3f) %s%s", most, PerStep(g_run_phase[1][top], 1),
              PerStep(g_run_phase[0][top], 0), top & SPIKE_INTER ? "i:" : "", g_phname[top & (SPIKE_INTER - 1)]);
     }
     RunTable("at", g_leaf, 15);              /* 64-byte pieces of code, waits left out */
@@ -908,7 +933,7 @@ static void SpikeRun(void)
     for (i = 0; i < n; i++) {
         const Stack *s = (const Stack *)best[i];
         StackText(&s->s, line, sizeof line);
-        TLog("TEMP run stack %+.3f ms/step (slow %.3f normal %.3f) %s", Excess(s->n), PerStep(s->n[1], 1),
+        TLog("PROF run stack %+.3f ms/step (slow %.3f normal %.3f) %s", Excess(s->n), PerStep(s->n[1], 1),
              PerStep(s->n[0], 0), line);
     }
 }
@@ -964,6 +989,17 @@ static void SpikeStop(void)
     g_sampler = NULL;
     SpikeRun();
 }
+#else
+static inline unsigned long long PStart(void) { return 0; }
+static inline unsigned long long PStartFine(void) { return 0; }
+static inline void PEnd(int id, unsigned long long since) { (void)id; (void)since; }
+static inline void PEndFine(int id, unsigned long long since) { (void)id; (void)since; }
+static inline void PCount(int id) { (void)id; }
+static inline void PLap(int id, unsigned long long *since) { (void)id; (void)since; }
+static inline int Phase(int p) { return p; }
+static inline void SetPhase(int p) { (void)p; }
+static inline void SpikeStop(void) {}
+#endif
 
 /* Render thread (INI RenderThread, see the top). */
 #define RT_RING       (16u << 20)          /* a power of two; a race frame takes about 1 MB */
@@ -1031,9 +1067,12 @@ static unsigned int g_rt_sent, g_rt_shown;     /* swaps recorded and made */
 static unsigned short g_rt_cw;
 static unsigned int g_rt_mxcsr;
 static unsigned long long g_rt_began;      /* profiler: the record being written */
-/* profiler, written by the render thread: its time in calls and in swaps (time stamp counter / 16, wrapping), and the
- * longest time between two of its swaps in performance counts */
+#ifdef BT_PROFILE
+/* written by the render thread: its time in calls and in swaps (time stamp counter / 16, wrapping), and the longest
+ * time between two of its swaps in performance counts */
 static volatile unsigned int g_rt_run, g_rt_swaptime, g_rt_gap;
+static unsigned long long g_rt_held;       /* its waits for display times: not work */
+#endif
 static unsigned int g_rt_screen[2], g_rt_texmin[2], g_rt_texmax[2], g_rt_known;    /* answers that do not change */
 
 static unsigned int __attribute__((force_align_arg_pointer)) RtInvoke(void *fn, const unsigned int *a, unsigned int n)
@@ -1055,13 +1094,13 @@ static unsigned int __attribute__((force_align_arg_pointer)) RtInvoke(void *fn, 
 /* The data of a record: after its arguments. */
 static inline unsigned char *RtData(RtCmd *c) { return (unsigned char *)(c->arg + c->nargs); }
 
-static unsigned long long g_rt_held;      /* the render thread's waits for display times: not work (profiler) */
-
 /* The render thread waits for a swap's display time. One more than 50 ms away is not waited for. */
 static void RtHold(LONGLONG due)
 {
     LARGE_INTEGER now;
+#ifdef BT_PROFILE
     unsigned long long began = __rdtsc();
+#endif
     QueryPerformanceCounter(&now);
     if (due - now.QuadPart > g_freq.QuadPart / 20)
         return;
@@ -1072,7 +1111,9 @@ static void RtHold(LONGLONG due)
             _mm_pause();
         QueryPerformanceCounter(&now);
     }
+#ifdef BT_PROFILE
     g_rt_held += __rdtsc() - began;
+#endif
 }
 
 /* The record at the tail, and the tail past it. */
@@ -1086,22 +1127,28 @@ static void RtStep(void)
         if (c->result)
             *c->result = r;
     } else if (c->kind == RTK_SWAP) {
+        LONGLONG due;
+#ifdef BT_PROFILE
         static LONGLONG last;
         unsigned long long began;
         LARGE_INTEGER now;
-        LONGLONG due;
+#endif
         memcpy(&due, RtData(c), sizeof due);
         if (due)
             RtHold(due);
+#ifdef BT_PROFILE
         began = __rdtsc();
+#endif
         while ((int)RtInvoke(g_rt_real[RT_PENDING], NULL, 0) > 0)       /* as the renderer's Flip does */
             _mm_pause();
         RtInvoke(c->fn, c->arg, c->nargs);
+#ifdef BT_PROFILE
         g_rt_swaptime += (unsigned int)((__rdtsc() - began) >> 4);
         QueryPerformanceCounter(&now);
         if (last && now.QuadPart - last > (LONGLONG)g_rt_gap)
             g_rt_gap = (unsigned int)(now.QuadPart - last);
         last = now.QuadPart;
+#endif
         __atomic_store_n(&g_rt_shown, g_rt_shown + 1, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&g_rt_tail, tail + size, __ATOMIC_SEQ_CST);
@@ -1115,7 +1162,9 @@ static DWORD WINAPI __attribute__((force_align_arg_pointer)) RtThread(void *unus
     __asm__ volatile("fldcw %0" : : "m"(g_rt_cw));         /* round as the game's thread does */
     __asm__ volatile("ldmxcsr %0" : : "m"(g_rt_mxcsr));
     for (;;) {
+#ifdef BT_PROFILE
         unsigned long long began;
+#endif
         if (__atomic_load_n(&g_rt_head, __ATOMIC_ACQUIRE) == g_rt_tail) {
             unsigned long long since = __rdtsc();
             while (__atomic_load_n(&g_rt_head, __ATOMIC_ACQUIRE) == g_rt_tail && __rdtsc() - since < 400000)
@@ -1133,15 +1182,19 @@ static DWORD WINAPI __attribute__((force_align_arg_pointer)) RtThread(void *unus
                 }
             }
         }
+#ifdef BT_PROFILE
         began = __rdtsc();
+#endif
         while (__atomic_load_n(&g_rt_head, __ATOMIC_ACQUIRE) != g_rt_tail) {
             unsigned int shown = g_rt_shown;
             RtStep();
             if (g_rt_shown != shown)
                 break;                                     /* so that the time is added up every frame */
         }
+#ifdef BT_PROFILE
         g_rt_run += (unsigned int)((__rdtsc() - began - g_rt_held) >> 4);
         g_rt_held = 0;
+#endif
     }
 }
 
@@ -1323,7 +1376,7 @@ RT_PROXY U Rt_PENDING(void) { return 0; }        /* the queued swap waits for th
 RT_PROXY void Rt_SWAP(U interval)
 {
     unsigned long long began;
-    unsigned int turns = 0, depth, frames;
+    unsigned int turns = 0;
     DWORD since = 0;
     RtCmd *c;
     static LONGLONG dues[8];
@@ -1340,12 +1393,15 @@ RT_PROXY void Rt_SWAP(U interval)
     memcpy(RtData(c), &due, sizeof due);
     g_rt_sent++;
     dues[g_rt_sent & 7] = due;
+#ifdef BT_PROFILE
     if (g_profile) {
+        unsigned int depth, frames;
         depth = g_rt_head + c->size - __atomic_load_n(&g_rt_tail, __ATOMIC_ACQUIRE);
         frames = g_rt_sent - __atomic_load_n(&g_rt_shown, __ATOMIC_ACQUIRE);
         if (depth / 1024.0 > g_pv[V_QKB]) g_pv[V_QKB] = depth / 1024.0;
         if (frames > g_pv[V_QFRAMES]) g_pv[V_QFRAMES] = frames;
     }
+#endif
     RtCommit(c);
     /* back-pressure: at most one swap queued behind the frame now being recorded, two with display times (the
      * game's thread then has a whole frame spacing more for its own work) */
@@ -1637,6 +1693,7 @@ static void RtMode(void)
         Log("Render thread: off");
 }
 
+#ifdef BT_PROFILE
 /* The render thread's side of the profile, added to this frame's. */
 static void RtProfile(double ms_per_count)
 {
@@ -1701,18 +1758,18 @@ static void ProfileFrame(LONGLONG entered, unsigned int steps)
         if (frame > PROF_SLOW_MS) {
             slow++;
             PText(text, sizeof text, ms, count);
-            TLog("TEMP slow t %lu frame %.2f busy %.2f steps %u |%s", (unsigned long)GetTickCount(), frame, busy,
+            TLog("PROF slow t %lu frame %.2f busy %.2f steps %u |%s", (unsigned long)GetTickCount(), frame, busy,
                  steps, text);
         }
         if (now.QuadPart - second >= g_freq.QuadPart) {
             for (i = 0; i < P_N + V_N; i++) sum[i] /= frames;
             for (i = 0; i < C_N; i++) csum[i] /= frames;
             PText(text, sizeof text, sum, csum);
-            TLog("TEMP second t %lu frames %u slow %u frame %.2f busy %.2f | avg%s", (unsigned long)GetTickCount(),
+            TLog("PROF second t %lu frames %u slow %u frame %.2f busy %.2f | avg%s", (unsigned long)GetTickCount(),
                  frames, slow, sum_frame / frames, sum_busy / frames, text);
             PText(text, sizeof text, max, cmax);
-            TLog("TEMP second max frame %.2f busy %.2f |%s", max_frame, max_busy, text);
-            TLog("TEMP second mixer set %u skipped %u worst %.2f ms", g_mixer_set, g_mixer_skip, g_mixer_worst);
+            TLog("PROF second max frame %.2f busy %.2f |%s", max_frame, max_busy, text);
+            TLog("PROF second mixer set %u skipped %u worst %.2f ms", g_mixer_set, g_mixer_skip, g_mixer_worst);
             g_mixer_set = g_mixer_skip = 0;
             g_mixer_worst = 0.0;
             frames = slow = 0;
@@ -1729,6 +1786,8 @@ static void ProfileFrame(LONGLONG entered, unsigned int steps)
     last = now.QuadPart;
     last_tsc = tsc;
 }
+
+#endif
 
 static void ReadIni(void)
 {
@@ -1753,7 +1812,7 @@ static void WaitUntil(LONGLONG due)
         if (due - now.QuadPart > g_freq.QuadPart / 500)   /* more than 2 ms to go: give the CPU away */
             Sleep(1);
     }
-    g_phase = phase;
+    SetPhase(phase);
 }
 
 static void IniPoll(void);          /* reads the INI again when the file has changed (see Pause menu) */
@@ -1767,20 +1826,26 @@ unsigned int __cdecl __attribute__((force_align_arg_pointer)) Timing(void)
     LONGLONG step;
     unsigned int steps;
     DWORD tick;
+#ifdef BT_PROFILE
     static DWORD flushed;
     LONGLONG entered;
+#endif
 
     IniPoll();                       /* before the wait, which absorbs it */
     MusicPoll();
     step = g_freq.QuadPart / g_rate;
     QueryPerformanceCounter(&now);
+#ifdef BT_PROFILE
     entered = now.QuadPart;
+#endif
+#ifdef BT_PROFILE
     g_tbuffered = 1;
     if (g_tlen && GetTickCount() - flushed >= 1000) {      /* before the wait, which absorbs it */
         flushed = GetTickCount();
         TFlush();
         QueryPerformanceCounter(&now);
     }
+#endif
     if (!last)
         last = now.QuadPart - step;
     WaitUntil(last + step);
@@ -1800,8 +1865,10 @@ unsigned int __cdecl __attribute__((force_align_arg_pointer)) Timing(void)
     g_frame++;
     if (g_rt_mode)
         RtInstall();
+#ifdef BT_PROFILE
     if (g_profile)
         ProfileFrame(entered, steps);
+#endif
     return steps;
 }
 
@@ -1817,7 +1884,7 @@ static void WINAPI QuickExit(UINT code)
     TerminateProcess(GetCurrentProcess(), code);
 }
 
-/* TEMP diagnostics: write every message box the game shows to the log (one appears when quitting). */
+/* Diagnostics (see the top): every message box the game shows goes to the log too. */
 static int (WINAPI *g_msgbox)(HWND, LPCSTR, LPCSTR, UINT);
 
 static int WINAPI LoggedMessageBox(HWND w, LPCSTR text, LPCSTR caption, UINT type)
@@ -1855,10 +1922,12 @@ static MMRESULT WINAPI __attribute__((force_align_arg_pointer))
 QuietMixerSet(HMIXEROBJ mixer, LPMIXERCONTROLDETAILS d, DWORD flags)
 {
     static unsigned int next;
+#ifdef BT_PROFILE
     LARGE_INTEGER before, after;
+    double ms;
+#endif
     MMRESULT result;
     DWORD value = 0;
-    double ms;
     /* only the game's form is remembered: one unsigned value of one channel of a control */
     int i, simple = flags == MIXER_OBJECTF_HMIXER && d && d->cbStruct >= sizeof *d && d->cChannels == 1 &&
                     !d->cMultipleItems && d->cbDetails == sizeof value && d->paDetails;
@@ -1868,16 +1937,22 @@ QuietMixerSet(HMIXEROBJ mixer, LPMIXERCONTROLDETAILS d, DWORD flags)
     if (simple) {
         value = *(const DWORD *)d->paDetails;
         if (i < MIXER_CONTROLS && g_mixer_last[i].value == value) {
+#ifdef BT_PROFILE
             g_mixer_skip++;
+#endif
             return MMSYSERR_NOERROR;
         }
     }
+#ifdef BT_PROFILE
     QueryPerformanceCounter(&before);
+#endif
     result = g_mixer(mixer, d, flags);
+#ifdef BT_PROFILE
     QueryPerformanceCounter(&after);
     ms = (after.QuadPart - before.QuadPart) * 1000.0 / g_freq.QuadPart;
     g_mixer_set++;
     if (ms > g_mixer_worst) g_mixer_worst = ms;
+#endif
     if (simple) {
         if (i == MIXER_CONTROLS)
             i = (int)(next++ % MIXER_CONTROLS);
@@ -2287,11 +2362,6 @@ static MMRESULT WINAPI CdMixerSet(HMIXEROBJ mixer, LPMIXERCONTROLDETAILS d, DWOR
         return MMSYSERR_INVALPARAM;
     value = *(const DWORD *)d->paDetails;
     g_music_volume = value > 0xFFFF ? 0xFFFF : (LONG)value;
-    {                                                                   /* TEMP: the values the game sets */
-        static int lines;
-        if (lines++ < 40)
-            Log("TEMP music volume %#lx", (unsigned long)value);
-    }
     return MMSYSERR_NOERROR;
 }
 
@@ -2633,7 +2703,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag2D(void *ot)
 {
     int phase = Phase(PH_2D);
     DrawOTag2DNow(ot);
-    g_phase = phase;
+    SetPhase(phase);
 }
 
 static int HookCall(unsigned int site, unsigned int target, const void *to)
@@ -2878,64 +2948,6 @@ unsigned int __cdecl __attribute__((force_align_arg_pointer)) AddPrim(unsigned i
     *ot = (unsigned int)(UINT_PTR)prim | 1u;
     *prim = next;
     return next;
-}
-
-static int g_diag;                  /* INI Diagnostics: the TEMP counters and their lines below */
-
-/* TEMP diagnostic, drawing unchanged: how the textured polygons of the cars are drawn. The points projected while a
- * car is drawn are noted, so its polygons are known again in the renderer. Needs SteadyCars (its draw hooks). */
-#define CAR_POINTS    16384u
-static struct { unsigned int key, frame; } g_carpt[CAR_POINTS];
-static struct {
-    unsigned int export[4], exact, missed, ambiguous, rebuilt;
-    double spread;                                      /* largest W ratio within one polygon, - 1 */
-    double len_lo, len_hi, skew;                        /* wheel matrices: drawn / game row length; game's skew */
-    unsigned int smooth;                                /* polygons given exact screen positions */
-    double moved;                                       /* and the farthest a vertex was moved, in subpixels */
-} g_carlog = {.len_lo = 1e9};
-
-static void CarPointPut(unsigned int key)
-{
-    unsigned int i = (key * 0x9E3779B1u >> 16) & (CAR_POINTS - 1);
-    g_carpt[i].key = key;
-    g_carpt[i].frame = g_frame;
-}
-
-static int CarPoint(unsigned int key)
-{
-    unsigned int i = (key * 0x9E3779B1u >> 16) & (CAR_POINTS - 1);
-    return g_carpt[i].key == key && g_frame - g_carpt[i].frame <= 1;
-}
-
-/* Rows of the wheels' matrices (after the body's 9 entries): the drawn ones against the game's. A length that changes
- * or rows not at right angles change the wheel's shape itself. */
-static void CarWheelShape(const short *game, const short *drawn, int count)
-{
-    int m, i, j, k;
-    for (m = 9; m + 9 <= count; m += 9) {
-        double len[3];
-        for (i = 0; i < 3; i++) {
-            double g = 0.0, d = 0.0;
-            for (k = 0; k < 3; k++) {
-                g += (double)game[m + i * 3 + k] * game[m + i * 3 + k];
-                d += (double)drawn[m + i * 3 + k] * drawn[m + i * 3 + k];
-            }
-            len[i] = sqrt(g);
-            if (g > 0.0) {
-                double r = sqrt(d / g);
-                if (r < g_carlog.len_lo) g_carlog.len_lo = r;
-                if (r > g_carlog.len_hi) g_carlog.len_hi = r;
-            }
-        }
-        for (i = 0; i < 3; i++) {
-            double dot = 0.0;
-            j = (i + 1) % 3;
-            for (k = 0; k < 3; k++)
-                dot += (double)game[m + i * 3 + k] * game[m + j * 3 + k];
-            if (len[i] > 0.0 && len[j] > 0.0 && fabs(dot) / (len[i] * len[j]) > g_carlog.skew)
-                g_carlog.skew = fabs(dot) / (len[i] * len[j]);
-        }
-    }
 }
 
 /* Fine camera (see the top). The offsets the game rotates are whole units; "exact" is the offset in 1/4096 units. */
@@ -3207,8 +3219,6 @@ void __cdecl __attribute__((force_align_arg_pointer, target("sse2"))) Projection
         return;
     }
     part = PStartFine();
-    if (g_cardraw && g_diag)
-        CarPointPut(DepthKey(x, y));
     if (h > 0 && zz > 0)
         w = (unsigned int)MulDivTrunc(h * FINE, W_ONE, (int)zz);
     if (!w) w = 1;
@@ -3244,10 +3254,7 @@ static unsigned int g_ncorr;
 static int g_in3d, g_premultiplied;    /* the polygon being clipped holds u * W, v * W, already inset */
 static int g_depthbuf;                 /* INI DepthBuffer */
 static double g_zk;                    /* the polygon being clipped: depth W = its vertices' field 2 * g_zk; 0 none */
-static unsigned int g_depthed;
 static unsigned char *g_r3;
-static unsigned int g_hits, g_misses, g_ambiguous, g_clipped, g_behind, g_screen, g_resolved;
-static unsigned int g_own, g_shared, g_screenonly;    /* TEMP diagnostic: how vertices got their depth */
 /* Texture inset of whole corrected polygons, in 1/16 texel (INI UVShrink). The renderer moves every u, v one texel
  * towards the polygon's centre so bilinear filtering does not pick up the next image in the texture page; half a
  * texel is what the filter needs, and a whole one squeezes small polygons visibly. */
@@ -3267,7 +3274,6 @@ static Cell g_cell_bank[BANKS][CELL_SLOTS], *g_cell = g_cell_bank[0];
 static int g_cells;                 /* bug.exe is patched */
 static int g_cells_ready;           /* and the renderer is hooked: the cells are not inset there */
 static int g_cell_parent;           /* the running subdivider got the inset copy */
-static unsigned int g_ncells;
 const unsigned char *g_prim;        /* the primitive the renderer is drawing (PreClipEntry) */
 
 #define CELL_XY(prim, j)  (*(const unsigned int *)((prim) + 0x08 + (j) * 0x0C))
@@ -3693,7 +3699,7 @@ static ClipList *NearPolygon(const ClipList *in, const Record *const *own, int o
     rebuild = Strays(in, view, ox, oy);
     if (!rebuild) {
         for (i = 0; i < n; i++) {
-            if (own[i] && !g_diag)                  /* its own projection's W is taken instead */
+            if (own[i])                             /* its own projection's W is taken instead */
                 w[i] = 0;
             else
                 w[i] = DepthOver(*(volatile int *)PROJ_H, view[i]->v[2]);
@@ -3948,36 +3954,6 @@ static void Premultiply(ClipList *in, const int *w)
         in->v[i * 8 + 2] = w[i];
 }
 
-/* TEMP diagnostic: how often the screen point alone would have given a vertex another depth. */
-static void CountOwn(const Record *own, unsigned int key)
-{
-    int w;
-    if (!own) {
-        g_screenonly++;
-        return;
-    }
-    g_own++;
-    w = DepthGet(key);
-    if (w >= 0 && (unsigned int)abs(w - (int)own->w) > own->w / 64)
-        g_shared++;
-}
-
-/* TEMP diagnostic: which polygons have vertices no projection recorded (one frame's first ones, in the fourth second
- * of 3D). */
-static int g_misslog;
-
-static void LogMissed(const ClipList *in, int ox, int oy, int missed, int site)
-{
-    char text[200];
-    int i, at = 0;
-    for (i = 0; i < in->n; i++) {
-        const int *v = in->v + i * 8;
-        at += snprintf(text + at, sizeof text - at, " (%d,%d uv %d,%d%s)", v[0] - ox, v[1] - oy, v[3], v[4],
-                       missed >> i & 1 ? " ?" : "");
-    }
-    TLog("Missed: call %#x, primitive code %#x:%s", site, g_prim ? g_prim[7] : 0, text);
-}
-
 /* W of a point drawn by the near branch (at NearPlane, not at its depth): such polygons get no depth. */
 static int NearBranchW(void)
 {
@@ -3995,7 +3971,6 @@ static int NearBranchW(void)
  * and the polygon is clipped to the screen. */
 void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void *out)
 {
-    unsigned int site = (const unsigned char *)__builtin_return_address(0) - 5 - g_r3;
     unsigned long long began = PStart(), part;
     int phase = Phase(PH_PRECLIP);
     g_premultiplied = 0;
@@ -4008,17 +3983,10 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
         const Record *own[4] = {0};
         unsigned int key[4];
         ClipList *poly, *clipped;
-        int car = g_diag;                             /* TEMP diagnostic */
-        for (i = 0; car && i < in->n; i++)
-            car = CarPoint(DepthKey(in->v[i * 8] - ox, in->v[i * 8 + 1] - oy));
-        if (car)
-            g_carlog.export[site == 0x1417 ? 0 : site == 0x195A ? 1 : site == 0x1E54 ? 2 : 3]++;
         part = PStart();
         for (i = 0; i < in->n; i++)
             key[i] = DepthKey(in->v[i * 8] - ox, in->v[i * 8 + 1] - oy);
         OwnRecords(g_prim, in->n, key, own);
-        for (i = 0; g_diag && i < in->n; i++)
-            CountOwn(own[i], key[i]);
         PEnd(P_OWN, part);
         g_carpoly = g_exactcars && AddedByCar(g_prim);
         part = PStart();
@@ -4026,43 +3994,16 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
         PEnd(P_NEAR, part);
         if (poly)
             PCount(C_NEAR);
-        if (poly) {
-            g_carlog.rebuilt += car;
-            if (poly->n) g_clipped++;
-            else g_behind++;
-        } else {
+        if (!poly) {
             for (i = 0; i < in->n; i++) {
-                /* the table only where nothing better is known (and for the TEMP counters) */
-                w[i] = g_diag || (!known && !own[i]) ? DepthGet(key[i]) : 0;
-                if (known) {                          /* the depth of this polygon's own point */
-                    if (!w[i]) g_resolved++;
+                /* the table only where nothing better is known */
+                w[i] = !known && !own[i] ? DepthGet(key[i]) : 0;
+                if (known)                            /* the depth of this polygon's own point */
                     w[i] = seen[i];
-                }
                 if (own[i])
                     w[i] = (int)own[i]->w;
                 if (w[i] < 0) missed |= 1 << i;
                 else if (!w[i]) ambiguous = 1;
-            }
-            if (missed && g_misslog > 0) {
-                g_misslog--;
-                LogMissed(in, ox, oy, missed, site);
-            }
-            if (missed) g_misses++;
-            else if (ambiguous) g_ambiguous++;
-            else g_hits++;
-            if (car) {                                /* TEMP diagnostic */
-                if (missed) g_carlog.missed++;
-                else if (ambiguous) g_carlog.ambiguous++;
-                else {
-                    int lo = w[0], hi = w[0];
-                    for (i = 1; i < in->n; i++) {
-                        if (w[i] < lo) lo = w[i];
-                        if (w[i] > hi) hi = w[i];
-                    }
-                    g_carlog.exact++;
-                    if ((double)hi / lo - 1.0 > g_carlog.spread)
-                        g_carlog.spread = (double)hi / lo - 1.0;
-                }
             }
             if (missed || ambiguous)                  /* affine: one W */
                 for (i = 0; i < in->n; i++)
@@ -4101,13 +4042,12 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClip(ClipList *in, void
         PEnd(P_SCREEN, part);
         if (clipped) {
             poly = clipped;
-            g_screen++;
             PCount(C_SCREEN);
         }
         in = poly;
     }
     PEnd(P_PRECLIP, began);
-    g_phase = phase;
+    SetPhase(phase);
     ((void (__cdecl *)(ClipList *, void *))(g_r3 + R3_CLIP_Y))(in, out);
 }
 
@@ -4172,8 +4112,6 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClipPlain(ClipList *in,
         for (i = 0; i < in->n; i++) {
             int *v = in->v + i * 8;
             int w = own[i] ? (int)own[i]->w : DepthGet(key[i]);
-            if (g_diag)
-                CountOwn(own[i], key[i]);
             if (w <= 0 || w >= wnear)
                 break;
             v[2] = w;
@@ -4182,7 +4120,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) PreClipPlain(ClipList *in,
             g_zk = 1.0;
     }
     PEnd(P_PRECLIP, began);
-    g_phase = phase;
+    SetPhase(phase);
     ((void (__cdecl *)(ClipList *, void *))(g_r3 + R3_CLIP_Y))(in, out);
 }
 
@@ -4207,7 +4145,6 @@ void __cdecl __attribute__((force_align_arg_pointer)) PostClip(void *in, ClipLis
         if (i == out->n) {
             g_zn[at] = (unsigned char)i;
             g_zany = 1;
-            g_depthed++;
         }
     }
     g_zk = 0.0;
@@ -4577,14 +4514,16 @@ static void DepthFlush(void)
     g_depthonly = 0;
     GR(Gr1, R3_GR_ALPHATEST)(GR_ALWAYS);
     GR(Gr2, R3_GR_COLORMASK)(1, 0);
+#ifdef BT_PROFILE
     if (g_profile)
         g_pc[C_GLSTATE] += 4;                                /* colour mask and alpha test, off and back */
+#endif
     g_set_mode = 0;                                          /* the blend function was not followed */
     ApplyState(&g_want);                                     /* the polygon about to be drawn */
     g_npend = 0;
     g_zfirst = ZT_NEVER;
     PEnd(P_ZPASS, began);
-    g_phase = phase;
+    SetPhase(phase);
 }
 
 static void DrawWithDepth(unsigned char *v, int n, int line)
@@ -4606,9 +4545,9 @@ static void DrawWithDepth(unsigned char *v, int n, int line)
         g_zplanned = g_zskip && count <= R3_MAX_POLYS;
         if (g_zplanned) {
             began = PStart();
-            g_phase = PH_ZPLAN;
+            SetPhase(PH_ZPLAN);
             DepthPlan(g_r3 + R3_BATCH, (const int *)(g_r3 + R3_BATCH_ABR), count);
-            g_phase = PH_BATCH;
+            SetPhase(PH_BATCH);
             PEnd(P_ZPLAN, began);
         }
     }
@@ -4720,7 +4659,9 @@ static void SortBatch(const unsigned char *batch, const int *abr, const int *tex
 {
     static unsigned short last[SORT_KEYS];       /* the latest run of each slot's state (checked, never cleared) */
     int i, k, r, runs = 0, pos = 0;
+#ifdef BT_PROFILE
     int held = -1;
+#endif
     for (i = 0; i < count; i++) {
         const unsigned char *poly = batch + i * R3_STRIDE, *v = poly + 4;
         int n = *(const short *)poly, flags = 0;
@@ -4748,10 +4689,12 @@ static void SortBatch(const unsigned char *batch, const int *abr, const int *tex
         g_sn[i] = (unsigned char)n;
         g_snext[i] = 0xFFFF;
         key = (unsigned int)tex[i] << 3 | (abr[i] & 3) << 1 | (flags & SORT_DEPTH);
+#ifdef BT_PROFILE
         if (g_profile && tex[i] != R3_UNTEXTURED && tex[i] != held) {
             held = tex[i];
             g_pc[C_TEXIN]++;                    /* texture changes of the game's order */
         }
+#endif
         slot = key & (SORT_KEYS - 1);
         r = last[slot];
         if (r < runs && g_run[r].key == key && (r == runs - 1 || MayJoin(batch, i, r, runs))) {
@@ -4811,11 +4754,13 @@ int __cdecl __attribute__((force_align_arg_pointer)) SortedBatch(void)
 /* In place of the store that empties the batch once it is drawn. */
 void __cdecl __attribute__((force_align_arg_pointer)) DepthEnd(void)
 {
+#ifdef BT_PROFILE
     if (g_profile)
         g_pc[C_POLYS] += *(unsigned int *)(g_r3 + R3_BATCH_N);
+#endif
     if (g_zon) {
         PEnd(P_BATCH, g_batch_began);
-        g_phase = g_zphase;
+        SetPhase(g_zphase);
         DepthState(GR_ALWAYS, 1);
         GR(Gr1, R3_GR_DEPTHMODE)(GR_DISABLE);
         g_zon = 0;
@@ -4927,7 +4872,6 @@ void __cdecl __attribute__((force_align_arg_pointer)) Shrink(int n)
     const int *v = (const int *)(g_r3 + R3_CLIPPED);
     Corrected *c;
     int i, cell = g_in3d && g_cells && IsCell(g_prim);
-    if (cell) g_ncells++;                                /* its u, v already follow the inset parent */
     if (!g_premultiplied || n <= 0 || n > BATCH_VERTS) {
         if (!cell)
             ((void (__cdecl *)(int))(g_r3 + R3_SHRINK))(n);
@@ -4942,11 +4886,8 @@ void __cdecl __attribute__((force_align_arg_pointer)) Shrink(int n)
     c->exact = g_exact.n > 0;
     if (!c->exact)
         return;
-    g_carlog.smooth++;
     for (i = 0; i < n; i++) {
         ExactDelta(v[i * 8], v[i * 8 + 1], &c->dx[i], &c->dy[i]);
-        if (fabs(c->dx[i]) > g_carlog.moved) g_carlog.moved = fabs(c->dx[i]);
-        if (fabs(c->dy[i]) > g_carlog.moved) g_carlog.moved = fabs(c->dy[i]);
     }
 }
 
@@ -5015,56 +4956,6 @@ static int HookRenderer(unsigned char *b)
     return 1;
 }
 
-/* TEMP diagnostic: one line per second while cars are drawn, for the first 120. */
-static void LogCars(void)
-{
-    static DWORD since;
-    static int lines;
-    DWORD now = GetTickCount();
-    if (lines >= 120 || !(g_carlog.exact + g_carlog.missed + g_carlog.ambiguous + g_carlog.rebuilt))
-        return;
-    if (!since)
-        since = now;
-    else if (now - since >= 1000) {
-        lines++;
-        since = now;
-        TLog("TEMP car polygons, second %d: GT3 %u, GT4 %u, FT3 %u, FT4 %u: %u exact, %u missed, %u ambiguous, "
-            "%u near-clipped; W differs within one polygon by up to %.1f%%; wheel matrices drawn/game length "
-            "%.4f..%.4f, game skew %.4f; %u at exact positions (moved up to %.2f subpixels)", lines,
-            g_carlog.export[0], g_carlog.export[1], g_carlog.export[2], g_carlog.export[3], g_carlog.exact,
-            g_carlog.missed, g_carlog.ambiguous, g_carlog.rebuilt, g_carlog.spread * 100.0, g_carlog.len_lo,
-            g_carlog.len_hi, g_carlog.skew, g_carlog.smooth, g_carlog.moved);
-        memset(&g_carlog, 0, sizeof g_carlog);
-        g_carlog.len_lo = 1e9;
-    }
-}
-
-/* For the first 120 seconds of 3D, one line per second. */
-static void LogPerspective(void)
-{
-    static DWORD since;
-    static int lines;
-    DWORD now = GetTickCount();
-    if (lines >= 120 || (!since && !(g_hits + g_misses + g_ambiguous + g_clipped + g_behind)))
-        return;
-    if (!since)
-        since = now;
-    else if (now - since >= 1000) {
-        lines++;
-        since = now;
-        TLog("Perspective correction, second %d: %u polygons corrected, %u missed, %u ambiguous, %u cells, "
-            "%u near-clipped, %u behind the near plane, %u screen-clipped, %u shared screen points told apart, "
-            "%u with depth; vertices: %u from their polygon's own projection (%u of them shared their screen point "
-            "with another depth), %u by screen point", lines,
-            g_hits, g_misses, g_ambiguous, g_ncells, g_clipped, g_behind, g_screen, g_resolved, g_depthed,
-            g_own, g_shared, g_screenonly);
-        g_own = g_shared = g_screenonly = 0;
-        g_hits = g_misses = g_ambiguous = g_ncells = g_clipped = g_behind = g_screen = g_resolved = g_depthed = 0;
-        if (lines == 3)                                  /* TEMP */
-            g_misslog = 32;
-    }
-}
-
 /* Field of view (see the top). */
 static double g_zoom = 1.0;         /* narrower than the screen's view: the drawn 3D's zoom */
 static double g_widen = 1.0;        /* wider: the tangent of the half angle over that of the screen's view */
@@ -5131,7 +5022,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
     unsigned long long began = PStart(), part;
     int phase, hx = g_hx, hy = g_hy;
     if (g_hide_draw && !g_in_between) {   /* a step that is not shown */
-        g_phase = PH_LOGIC;
+        SetPhase(PH_LOGIC);
         return;
     }
     if (!b) {
@@ -5174,10 +5065,6 @@ void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
         part = PStart();
         FinishPerspective(b);
         PEnd(P_FINISH, part);
-        if (g_diag) {
-            LogPerspective();
-            LogCars();
-        }
     }
     for (i = 0; i < 2; i++) {
         *scale[i] = old_scale[i];
@@ -5189,7 +5076,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
     g_hy = hy;
     PEnd(P_DRAW3D, began);
     /* the step's own frame: the game goes on with its 2D list and the logic */
-    g_phase = g_in_between ? phase : PH_LOGIC;
+    SetPhase(g_in_between ? phase : PH_LOGIC);
 }
 
 /* Steady camera. Every frame FUN_00407F8E runs the logic, updates the cameras (FUN_0046BDD0 at 0x40A68F, 0x40A6AF),
@@ -5280,37 +5167,9 @@ static void CamDerive(short *m)
     }
 }
 
-/* TEMP diagnostic (INI CamLog2 = 1): one line per drawn frame of the first camera, what the game's camera moved
- * since its last frame and what the drawn one moved since the last drawn, to tell camera judder from anything else. */
-#define CAMLOG_LINES  36000         /* ten minutes at 60 */
-static int g_camlog;
-
-static void CamLog(const Pose *game, const Pose *was, const Pose *drawn, const Pose *drew, int cut)
-{
-    static unsigned int lines;
-    char text[512];
-    int i, at;
-    if (lines >= CAMLOG_LINES)
-        return;
-    at = snprintf(text, sizeof text, "TEMP cam %u t %lu cut %d game pos", ++lines, (unsigned long)GetTickCount(), cut);
-    for (i = 0; i < 3; i++)
-        at += snprintf(text + at, sizeof text - at, " %d", game->pos[i] - was->pos[i]);
-    at += snprintf(text + at, sizeof text - at, " m");
-    for (i = 0; i < 9; i++)
-        at += snprintf(text + at, sizeof text - at, " %d", game->m[i] - was->m[i]);
-    at += snprintf(text + at, sizeof text - at, " | drawn pos");
-    for (i = 0; i < 3; i++)
-        at += snprintf(text + at, sizeof text - at, " %d", drawn->pos[i] - drew->pos[i]);
-    at += snprintf(text + at, sizeof text - at, " m");
-    for (i = 0; i < 9; i++)
-        at += snprintf(text + at, sizeof text - at, " %d", drawn->m[i] - drew->m[i]);
-    TLog("%s", text);
-}
-
 static void CamHold(SteadyCam *s, unsigned char *cam)
 {
     Pose now;
-    Pose drew = s->drawn;                /* TEMP, for CamLog */
     const Pose *last = &s->game;
     short made[27];
     int i, k, cut, still;
@@ -5363,8 +5222,6 @@ static void CamHold(SteadyCam *s, unsigned char *cam)
         CamDerive(s->drawn.m);
     for (i = 0; i < 27; i++)
         *CamMatrix(cam, i) = s->drawn.m[i];
-    if (g_camlog && s == &g_cam[0] && s->have)
-        CamLog(&now, &s->game, &s->drawn, &drew, cut);
     s->game = now;
     s->have = s->held = 1;
 }
@@ -5458,7 +5315,8 @@ static double RecentHigh(const Recent *r)
 
 static int InRace(void);
 
-/* TEMP profiler: a frame was shown at "when" (the game's own flip: as the limiter's call returns). */
+#ifdef BT_PROFILE
+/* Profiler: a frame was shown at "when" (the game's own flip: as the limiter's call returns). */
 static void Presented(LONGLONG when)
 {
     static LONGLONG last;
@@ -5473,6 +5331,9 @@ static void Presented(LONGLONG when)
     }
     last = when;
 }
+#else
+static inline void Presented(LONGLONG when) { (void)when; }
+#endif
 
 /* The game's data: everything but the two primitive buffers (the step's frame stays in one, the intermediate frames
  * go into the other) and the sound structures, which the sound thread writes. */
@@ -5524,7 +5385,7 @@ static void StateSave(void)
     g_seed_before = *g_seed;
     PEnd(P_STATE, began);
     PEnd(P_SAVE, began);
-    g_phase = phase;
+    SetPhase(phase);
 }
 
 /* enter: put the saved data back, keeping what differs; else: put the kept data back again. */
@@ -5560,15 +5421,14 @@ static void StateSwap(int enter)
     } else
         *g_seed = seed_after;
     PEnd(P_STATE, began);
-    g_phase = phase;
+    SetPhase(phase);
 }
 
-static unsigned int g_interp_states;  /* TEMP test (INI InterpStates, a bit per extra game state, e.g. 4 = state 2) */
-
+/* Where frames are interpolated: the hub world (game state 2), races and levels (6 and 7). */
 static int InRace(void)
 {
     unsigned int state = *(volatile unsigned int *)GAME_STATE;
-    return (state == 6 || state == 7 || (g_interp_states >> state & 1)) && !*(volatile unsigned char *)PAUSE_MENU &&
+    return (state == 2 || state == 6 || state == 7) && !*(volatile unsigned char *)PAUSE_MENU &&
            !*(volatile unsigned char *)PAUSED && !*(volatile int *)CAM_SPLIT && !*(volatile int *)NETWORK &&
            !*(volatile int *)NO_DRAW && *(volatile int *)VIDEO_MODE == 0x69;
 }
@@ -5777,7 +5637,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadySky(unsigned char *c
     if (g_fps > g_rate)
         CamRecord((unsigned char *)CAM_FIRST);
     PEnd(P_CAM, began);
-    g_phase = PH_SCENE;
+    SetPhase(PH_SCENE);
     ((void (__cdecl *)(void *))SKY_DRAW)(cam);
 }
 
@@ -5786,7 +5646,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadyDrawn(void)
 {
     unsigned long long began = PStart();
     PLap(P_GBUILD, &g_mark);
-    g_phase = PH_TAIL;
+    SetPhase(PH_TAIL);
     CamRelease(&g_cam[0], (unsigned char *)CAM_FIRST);
     CamRelease(&g_cam[1], (unsigned char *)(CAM_FIRST + CAM_NEXT));
     FovProjection(0);
@@ -6032,8 +5892,6 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadyCar(unsigned char *c
         *at[i] = s->drawn[i];
     for (i = 0; i < CAR_SHORTS; i++)
         *m[i] = s->mdrawn[i];
-    if (g_diag)
-        CarWheelShape(mnow, s->mdrawn, CAR_SHORTS);    /* TEMP diagnostic */
     if (g_fps > g_rate)
         CarRecord(car, at, m, n);
     PEnd(P_CARS, began);
@@ -6092,10 +5950,13 @@ static void RenderBetween(int k, int parts)
     void (__cdecl *const put_env)(void *) = (void (__cdecl *)(void *))PUT_DRAW_ENV;
     unsigned char clear3d = env[ENV_CLEAR], clear2d = cdb[CDB_2D_ENV + ENV_CLEAR];
     unsigned int depth;
-    unsigned long long began = PStart(), lap = began, proj = g_pt[P_PROJ], preclip = g_pt[P_PRECLIP];
+    unsigned long long began = PStart(), lap = began;
+#ifdef BT_PROFILE
+    unsigned long long proj = g_pt[P_PROJ], preclip = g_pt[P_PRECLIP];
+#endif
 
     g_in_between = 1;
-    g_phase = PH_SCENE;
+    SetPhase(PH_SCENE);
     StateSwap(1);
     PLap(P_ISWAPIN, &lap);
     SwitchBank(1);
@@ -6130,24 +5991,26 @@ static void RenderBetween(int k, int parts)
     /* the step's own 2D list, exactly as its own frame will draw it */
     put_env(cdb + CDB_2D_ENV);
     *(volatile int *)BUDGET = 6000;
-    g_phase = PH_2D;
+    SetPhase(PH_2D);
     if (g_narrow2d)
         DrawOTag2D(cdb + CDB_2D_LIST);
     else
         ((void (__cdecl *)(void *))DRAW_OTAG)(cdb + CDB_2D_LIST);
     PLap(P_I2D, &lap);
-    g_phase = PH_PRESENT;
+    SetPhase(PH_PRESENT);
     ((void (__cdecl *)(void))PRESENT_BATCH)();
     PLap(P_IPRES, &lap);
     env[ENV_CLEAR] = clear3d;
     cdb[CDB_2D_ENV + ENV_CLEAR] = clear2d;
+#ifdef BT_PROFILE
     if (g_profile) {
         g_pt[P_IPROJ] += g_pt[P_PROJ] - proj;
         g_pt[P_IPRECLIP] += g_pt[P_PRECLIP] - preclip;
     }
+#endif
     PEnd(P_IRENDER, began);
     g_in_between = 0;
-    g_phase = PH_DECIDE;
+    SetPhase(PH_DECIDE);
 }
 
 /* The buffers where RenderBetween takes them to be, and nothing waiting in the renderer. */
@@ -6221,12 +6084,14 @@ void __cdecl __attribute__((force_align_arg_pointer)) FrameWait(unsigned int arg
     double work, icost = 0.0, mcost = 0.0;
     int count = 0, k, state, race;
     int place[TICKS_MAX], tween[TICKS_MAX], ticks = 0, m = 0;
-    int have = !g_hide_draw, draw = 1, fps = g_fps, between, screen, can;
+    int have = !g_hide_draw, draw = 1, fps = g_fps, between, screen, can, skipped;
 
     PLap(P_GTAIL, &g_mark);
+#ifdef BT_PROFILE
     if (g_sampling)
         SpikeStart();
-    g_phase = PH_LIMIT;
+#endif
+    SetPhase(PH_LIMIT);
     QueryPerformanceCounter(&entered);
     work = g_left ? (double)(entered.QuadPart - g_left) : 0.0;
     if (work > 4.0 * step)               /* back from the menus or a load: no poses carry over */
@@ -6234,7 +6099,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) FrameWait(unsigned int arg
     else if (work - g_paced > 0.0)
         RecentAdd(&g_mcost, work - g_paced);
     ((void (__cdecl *)(unsigned int))FRAME_WAIT)(arg);
-    g_phase = PH_DECIDE;
+    SetPhase(PH_DECIDE);
 
     race = InRace();
     state = *(volatile int *)GAME_STATE * 2 + race;
@@ -6244,22 +6109,6 @@ void __cdecl __attribute__((force_align_arg_pointer)) FrameWait(unsigned int arg
         Log("Interpolation: game state %d, %s", state / 2, state & 1 ? "interpolating" : "frames at the step rate");
     }
     QueryPerformanceCounter(&now);
-    {   /* TEMP: why steps go without an intermediate (counts over 120 steps) */
-        static int calls, why[7], dl;
-        int cut = CamCut(), buf = BuffersAsExpected();
-        why[0] += !g_planned; why[1] += g_steps != 1; why[2] += !race; why[3] += cut; why[4] += !buf;
-        if (g_planned && g_steps == 1 && race && !cut && buf) {
-            double lag = (double)(now.QuadPart - g_due);
-            why[5] += lag + RecentHigh(&g_icost) * g_decay + RecentHigh(&g_mcost) > step * 1.125;
-        }
-        if (++calls == 120 && dl < 300) {
-            dl++;
-            Log("TEMP skip why of 120: notplanned %d steps %d notrace %d cut %d buffers %d budget %d",
-                why[0], why[1], why[2], why[3], why[4], why[5]);
-            calls = 0; memset(why, 0, sizeof why);
-        }
-    }
-
     /* which of the display's ticks fall in this step, and whether the next step's own frame is one of them */
     if (fps != fps_was || g_rate != rate_was) {
         first = 0;
@@ -6286,14 +6135,19 @@ void __cdecl __attribute__((force_align_arg_pointer)) FrameWait(unsigned int arg
         /* as many as leave the next step at most an eighth of a step late; one if there is nothing else to show */
         for (count = m; count > !have && lag + count * icost + mcost > step * 1.125; count--)
             ;
+#ifdef BT_PROFILE
         if (g_profile) {
             g_pv[V_LAG] = lag * 1000.0 / g_freq.QuadPart;
             g_pv[V_IEST] = icost * 1000.0 / g_freq.QuadPart;
             g_pv[V_MEST] = mcost * 1000.0 / g_freq.QuadPart;
         }
+#endif
     }
+    skipped = race && between && m && !count;
+#ifdef BT_PROFILE
     g_step_race = race;                  /* sampler: of the step that runs from the limiter to its next call */
-    g_step_skipped = race && between && m && !count;
+    g_step_skipped = skipped;
+#endif
     g_hide_flip = !have && !count;       /* nothing in the back buffer: the picture stays */
     g_swap_due = between ? g_due : 0;    /* interpolating: the last step's frame is due now */
     if (count) {
@@ -6303,9 +6157,9 @@ void __cdecl __attribute__((force_align_arg_pointer)) FrameWait(unsigned int arg
         QueryPerformanceCounter(&now);
         if (have) {
             part = PStart();
-            g_phase = PH_FLIP;
+            SetPhase(PH_FLIP);
             flip();                      /* the last step's frame, when it would have been shown */
-            g_phase = PH_DECIDE;
+            SetPhase(PH_DECIDE);
             PEnd(P_IFLIP, part);
             QueryPerformanceCounter(&now);
             last_due = now.QuadPart;
@@ -6341,20 +6195,22 @@ void __cdecl __attribute__((force_align_arg_pointer)) FrameWait(unsigned int arg
             }
             if (k < count - 1) {
                 part = PStart();
-                g_phase = PH_FLIP;
+                SetPhase(PH_FLIP);
                 flip();                  /* the game shows the last one */
-                g_phase = PH_DECIDE;
+                SetPhase(PH_DECIDE);
                 PEnd(P_IFLIP, part);
             }
             QueryPerformanceCounter(&now);
             last_due = now.QuadPart > due ? now.QuadPart : due;
             Presented(last_due);
+#ifdef BT_PROFILE
             if (g_profile && k == 0)
                 g_pv[V_SLOT] = (last_due - g_due) * 1000.0 / g_freq.QuadPart;
+#endif
         }
         PEnd(P_INTER, began);
     } else {
-        if (g_step_skipped) {
+        if (skipped) {
             g_decay *= 0.99;             /* a slow spell passes: try again */
             PCount(C_SKIP);
         }
@@ -6370,7 +6226,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) FrameWait(unsigned int arg
     g_left = now.QuadPart;
     g_paced = 0;
     g_mark = PStart();
-    g_phase = PH_FLIP;                   /* the game's flip follows, then it draws the step's frame */
+    SetPhase(PH_FLIP);                   /* the game's flip follows, then it draws the step's frame */
 }
 
 /* The sounds the world drawing starts and stops (from the cars' positions): not again in intermediate frames. */
@@ -7516,7 +7372,6 @@ static void Change(int row, int dir)
         v = FovDefaultOf(FovNatural());
         v = FovStep(g_fov ? g_fov : v, dir, g_fov_can_widen ? 170 : v);
         SetFov(v, 0);
-        Log("TEMP menu: field of view %d (0 = auto)", g_fov);
         if (g_fov)
             IniSetInt("FieldOfView", g_fov);
         else
@@ -7588,18 +7443,6 @@ static void MusicPoll(void)
 static void __cdecl __attribute__((force_align_arg_pointer)) ModMenu(int split)
 {
     g_menu_seen = g_frame;
-    {                                                                                   /* TEMP */
-        static int last_item = -1, last_page = -1, lines;
-        if ((Word(MENU_ITEM) != last_item || g_page != last_page) && lines < 200) {
-            lines++;
-            Log("TEMP menu: frame %u, item %d, page %d, row %d, slider %d, confirm %d, keys up %d down %d enter %d "
-                "pause %d, split %d, video mode %#x", g_frame, Word(MENU_ITEM), g_page, g_row, Word(MENU_SLIDER),
-                Word(MENU_CONFIRM), Word(KEY_UP), Word(KEY_DOWN), Word(KEY_ENTER), Word(KEY_PAUSE), split,
-                Word(VIDEO_MODE));
-            last_item = Word(MENU_ITEM);
-            last_page = g_page;
-        }
-    }
     if (Word(MENU_ITEM) == 8 && !InLevel())
         *(volatile int *)MENU_ITEM = 6;          /* no item 8 in the hub world */
     if (Word(MENU_ITEM) == 8 && Pressed(KEY_ENTER) && !Word(MENU_SLIDER) && !Word(MENU_CONFIRM)) {
@@ -7718,24 +7561,23 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         strcpy(g_logpath, g_ini); s = strrchr(g_logpath, '.'); if (s) strcpy(s, ".log");
         DeleteFileA(g_logpath);
         Log("BuggyTweaks %s", VERSION);
-        AddVectoredExceptionHandler(1, CrashReport);   /* TEMP */
+        g_next_filter = SetUnhandledExceptionFilter(CrashReport);
         QueryPerformanceFrequency(&g_freq);
         timeBeginPeriod(1);
         ReadIni();
-        g_profile = (int)GetPrivateProfileIntA("BuggyTweaks", "Profile", 0, g_ini);       /* TEMP */
-        if (g_profile == 3) {                                                             /* TEMP */
+#ifdef BT_PROFILE
+        g_profile = (int)GetPrivateProfileIntA("BuggyTweaks", "Profile", 0, g_ini);
+        if (g_profile == 3) {
             g_profile = 1;
             g_sampling = 1;
             g_self_base = (unsigned int)(UINT_PTR)inst;
         }
-        g_diag = GetPrivateProfileIntA("BuggyTweaks", "Diagnostics", 0, g_ini) != 0;      /* TEMP */
+#endif
         g_zskip = Wanted("DepthSkip");
         g_sort = Wanted("SortByTexture");
         RtMode();
-        limiter = GetPrivateProfileIntA("BuggyTweaks", "OriginalSpeed", 0, g_ini) ? 0 : PatchLimiter();   /* TEMP test */
-        if (!limiter && GetPrivateProfileIntA("BuggyTweaks", "OriginalSpeed", 0, g_ini))
-            Log("TEMP test: the game's own frame limiter (original speed)");
-        else if (limiter)
+        limiter = PatchLimiter();
+        if (limiter)
             Log("Game speed: %d logic steps per second, one frame per step", g_rate);
         else
             Log("Frame limiter not as expected (another version of bug.exe?): game speed left as it is");
@@ -7747,23 +7589,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             Log("3dfx renderer: 32-bit desktop accepted");
         else
             Log("3dfx desktop check not as expected: left as it is");
-        {   /* TEMP test (INI SubdivDist, percent of the game's distances, 100 = original, 0 = never subdivide) */
-            static const unsigned int at[6] = {0x4107D4, 0x4113C7, 0x4123C4, 0x41385E, 0x414451, 0x415335};
-            int pct = GetPrivateProfileIntA("BuggyTweaks", "SubdivDist", 100, g_ini), i, ok = 1;
-            for (i = 0; i < 6; i++)
-                ok &= *(unsigned char *)(UINT_PTR)at[i] == 0x81 && (*(int *)(UINT_PTR)(at[i] + 3) == (i < 3 ? 0x86 : 0x300));
-            if (pct != 100 && ok) {
-                for (i = 0; i < 6; i++) {
-                    DWORD old;
-                    int *imm = (int *)(UINT_PTR)(at[i] + 3);
-                    VirtualProtect(imm, 4, PAGE_EXECUTE_READWRITE, &old);
-                    *imm = pct <= 0 ? -1 : (i < 3 ? 0x86 : 0x300) * pct / 100;
-                    VirtualProtect(imm, 4, old, &old);
-                }
-                Log("TEMP subdivision distances at %d%%", pct);
-            }
-        }
-        wide = Wanted("WideScreen") ? PatchWide() : -2;   /* TEMP test key: off = the 4:3 picture, stretched */
+        wide = PatchWide();
         g_finesub = Wanted("FineSubdivision");
         g_planar = Wanted("PlanarSubdivision");
         switch (wide) {
@@ -7775,7 +7601,6 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
                 Log("Wide screen: 2D list calls not as expected, HUD and menus stay stretched");
             break;
         case -1: Log("Wide screen: 4:3 or narrower picture, 3D left as it is"); break;
-        case -2: Log("Wide screen: off (INI), 3D and HUD left as they are"); break;
         default: Log("Wide screen: projection code not as expected, 3D left as it is");
         }
         if (!Wanted("Subpixel"))
@@ -7789,7 +7614,6 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
                 "%u patches", SUBPIXEL, g_hx, g_hy, g_znear, g_npatch);
         else
             Log("Subpixel precision: %s not as expected, nothing of it applied", g_bad);
-        g_interp_states = (unsigned int)GetPrivateProfileIntA("BuggyTweaks", "InterpStates", 0, g_ini) & 0xFFFFu;
         g_shrink = GetPrivateProfileIntA("BuggyTweaks", "UVShrink", 8, g_ini);
         if (g_shrink < 0 || g_shrink > 16) g_shrink = 8;
         g_wide = wide == 1;
@@ -7871,7 +7695,6 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             Log("Both halves: whole ground quads are drawn entirely, as the split ones");
         else
             Log("Both halves: ground code not as expected, left as it is");
-        g_camlog = GetPrivateProfileIntA("BuggyTweaks", "CamLog2", 0, g_ini) != 0;    /* TEMP diagnostic */
         camera = PatchSteadyCamera();
         g_camera_ok = camera;
         g_steadycam = Wanted("SteadyCamera") && camera;
@@ -7914,7 +7737,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         ReadRates();
         if (g_interp_ok) {
             if (g_fps > g_rate)
-                Log("Frame rate: native %d, interpolated to %d frames per second in races over %d logic steps: camera "
+                Log("Frame rate: native %d, interpolated to %d frames per second in the hub world and races over %d logic steps: camera "
                     "and cars in between, the rest of the scene and the HUD as in the step; menus, pause, split screen "
                     "and cuts at %d", g_native, g_fps, g_rate, g_rate);
             else
@@ -7925,21 +7748,23 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         if (g_fov_ok) {
             g_hx_base = g_hx;
             g_hy_base = g_hy;
-            g_fov_can_widen = camera && GetPrivateProfileIntA("BuggyTweaks", "TempWiden", 1, g_ini) && PatchFrustum();   /* TEMP test */
+            g_fov_can_widen = camera && PatchFrustum();
             if (!g_fov_can_widen)
                 Log("Field of view: camera or culling code not as expected, the view can only be narrowed");
             SetFov(ReadFov(), 1);
         }
         IniChanged();                                /* remember the file as read */
-        if (GetPrivateProfileIntA("BuggyTweaks", "TempMenu", 1, g_ini) && PatchMenu())   /* TEMP test */
+        if (PatchMenu())
             Log("Pause menu: BUGGYTWEAKS item added; INI changes are picked up while running");
         else
             Log("Pause menu code not as expected: no BUGGYTWEAKS item");
+#ifdef BT_PROFILE
         if (g_profile)
-            Log("TEMP profile: a line per frame over %.1f ms and a summary per second", PROF_SLOW_MS);
+            Log("PROF profiler: a line per frame over %.1f ms and a summary per second", PROF_SLOW_MS);
         if (g_sampling)
-            Log("TEMP sampler: a block per step busy over %.1f ms or without its intermediate frame, totals every 10 s; "
+            Log("PROF sampler: a block per step busy over %.1f ms or without its intermediate frame, totals every 10 s; "
                 "BuggyTweaks.asi loaded at %08x", SPIKE_BUSY_MS, g_self_base);
+#endif
         if (PatchWorker())
             Log("Start-up: worker thread suspended only after its start-up (no hang)");
         else
