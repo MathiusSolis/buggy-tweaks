@@ -245,9 +245,31 @@
  *
  * INI and menu. A change in the menu is written to the INI at once (only the value on the key's line: comments and
  * layout stay). The INI's time stamp is looked at once a second (in the limiter, before its wait), and a changed file
- * is read again: LogicRate, NativeFPS, FrameRate, SteadyCamera, SteadyCars, DepthBuffer, DepthSkip, SortByTexture and
- * FieldOfView take effect at once, the other keys at the next start. So that they can be switched, the camera, car,
- * interpolation and depth hooks are installed even while their option is off. */
+ * is read again: LogicRate, NativeFPS, FrameRate, SteadyCamera, SteadyCars, DepthBuffer, DepthSkip, SortByTexture,
+ * PauseMusic and FieldOfView take effect at once, the other keys at the next start. So that they can be switched, the camera, car,
+ * interpolation and depth hooks are installed even while their option is off.
+ *
+ * Music (INI MusicFiles). The game's music is the CD's audio tracks 2 to 11, played through MCI's "cdaudio" device and
+ * the mixer's CD line: without the disc there was none. With Music\Track02.ogg to Track11.ogg next to the mod
+ * (tools/extract-music.sh makes them from a disc image), bug.exe's imports of mciSendCommandA and of the eight mixer
+ * functions lead to the mod, which is the CD drive and the mixer for it: an audio CD of 11 tracks, track 1 data, so
+ * that the game's numbers stay. The game uses: open (cdaudio by type number), time format TMSF, status (media present,
+ * number of tracks, a track's type and length, mode), play from a track to the next one (for the last one: to its
+ * length, in whole seconds), stop and close; and it sets the volume of the mixer's CD line, 0 to 65535 (applied to the
+ * samples, linearly; the system's volume is not touched). Its limiter asks for the mode on every frame and starts the
+ * track again whenever it is not "playing", so a track that ended reads "stopped" and loops as from the disc. A thread
+ * of the mod decodes and plays (waveOut, 4 buffers of 40 ms); the game's thread only leaves it a command. Without all
+ * ten files (or with MusicFiles = off) the game's own CD audio plays and its mixer calls go to winmm as before (see CD
+ * volume). The game's second set of MCI and mixer calls, for MIDI music, is never called.
+ *
+ * Music in the pause menu (INI PauseMusic: off by default, as in the PC game; on, as on PlayStation). While the game's
+ * pause menu is open the music waits where it is and the mode still reads "playing", so the game does not start the track again. With the disc's own audio
+ * the CD is paused and resumed through MCI. The menu counts as open while its item is not 0 and its frame ran in one
+ * of the last steps (the item can stay set when a level is left from it).
+ *
+ * Credits. src/stb_vorbis.c is Sean Barrett's Ogg Vorbis decoder (https://github.com/nothings/stb), public domain or
+ * MIT (its licence is at the end of the file), unchanged. It is compiled on its own, without warnings and outside the
+ * unreachable-code check, which is about the mod's calls through the game's addresses. */
 #include <windows.h>
 #include <tlhelp32.h>
 #include <stdio.h>
@@ -257,8 +279,11 @@
 #include <math.h>
 #include <x86intrin.h>
 #include <emmintrin.h>
+#define STB_VORBIS_HEADER_ONLY
+#define STB_VORBIS_NO_PUSHDATA_API
+#include "stb_vorbis.c"
 
-#define VERSION "0.14.1"
+#define VERSION "0.15.1"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -1732,6 +1757,7 @@ static void WaitUntil(LONGLONG due)
 }
 
 static void IniPoll(void);          /* reads the INI again when the file has changed (see Pause menu) */
+static void MusicPoll(void);        /* pauses the music while the pause menu is open (see Music) */
 
 /* Wait until at least one logic step is due; return how many are (the game runs them, then draws one frame). */
 unsigned int __cdecl __attribute__((force_align_arg_pointer)) Timing(void)
@@ -1745,6 +1771,7 @@ unsigned int __cdecl __attribute__((force_align_arg_pointer)) Timing(void)
     LONGLONG entered;
 
     IniPoll();                       /* before the wait, which absorbs it */
+    MusicPoll();
     step = g_freq.QuadPart / g_rate;
     QueryPerformanceCounter(&now);
     entered = now.QuadPart;
@@ -1874,6 +1901,466 @@ static int PatchMixer(void)
     *slot = (void *)QuietMixerSet;
     VirtualProtect(slot, 4, old, &old);
     return 1;
+}
+
+/* Music (see Music at the top). */
+#define IAT_MCI          0x00AE652Cu  /* bug.exe's import slot for WINMM!mciSendCommandA */
+#define MCI_MODE_CALL    0x004865D1u  /* call [IAT_MCI]: the CD's mode */
+#define MUSIC_FIRST      2            /* the first and last audio tracks of the CD */
+#define MUSIC_LAST       11
+#define CD_DEVICE        0xCD01u      /* the emulated device's number */
+#define CD_MIXER         ((HMIXER)(UINT_PTR)0xCD02u)
+#define CD_CONTROL       0xCD03u
+#define MUSIC_RATE       44100
+#define SECTOR_SAMPLES   588          /* a CD frame: 1/75 s */
+#define WHOLE_TRACK      0xFFFFFFFFu
+#define MUSIC_BUFFERS    4
+#define MUSIC_FRAMES     1764         /* 40 ms */
+
+typedef MCIERROR (WINAPI *MciCommand)(MCIDEVICEID, UINT, DWORD_PTR, DWORD_PTR);
+static MciCommand g_mci;
+static int g_music_files;           /* the CD is emulated from the files */
+static int g_music_ok;              /* the MCI calls are hooked: PauseMusic works */
+static int g_pause_music;           /* INI PauseMusic (off by default: the PC game kept the music playing) */
+static unsigned int g_menu_seen;    /* the frame the pause menu's code last ran in */
+static MCIDEVICEID g_cd_device;     /* the disc's own device, without the files */
+static int g_cd_paused;             /* and paused by the mod */
+static unsigned int g_track_len[MUSIC_LAST + 1];    /* in samples */
+static volatile LONG g_music_volume = 0xFFFF;
+/* The game's CD volume is the sum of a left and a right volume of the PlayStation's scale (0 to 0x3FFF each, see
+ * 0x493F80), so its loudest is 0x7FFE, not 0xFFFF: that is played at the files' full level. */
+#define MUSIC_FULL 0x7FFE
+
+/* What the game's thread asks of the music thread. */
+static struct {
+    CRITICAL_SECTION lock;
+    HANDLE wake, thread;
+    unsigned int seq;                /* one more for every play and stop */
+    int playing, paused;
+    int track, end_track;
+    unsigned int offset, end_offset; /* samples into "track" and into "end_track" */
+} g_music;
+
+static void TrackPath(int track, char *path)
+{
+    char *s;
+    strcpy(path, g_ini);
+    s = strrchr(path, '\\');
+    s = s ? s + 1 : path;
+    snprintf(s, MAX_PATH - (s - path), "Music\\Track%02d.ogg", track);
+}
+
+static stb_vorbis *OpenTrack(int track, unsigned int offset)
+{
+    char path[MAX_PATH];
+    stb_vorbis *v;
+    int error = 0;
+    TrackPath(track, path);
+    v = stb_vorbis_open_filename(path, &error, NULL);
+    if (v && stb_vorbis_get_info(v).sample_rate != MUSIC_RATE) {
+        stb_vorbis_close(v);
+        v = NULL;
+    }
+    if (!v)
+        Log("Music: %s could not be opened as a 44.1 kHz Ogg Vorbis file (error %d)", path, error);
+    else if (offset)
+        stb_vorbis_seek(v, offset);
+    return v;
+}
+
+/* Decodes, sets the volume and queues. A waveOut buffer that is done, a new command and a change of pause wake it. */
+static DWORD WINAPI __attribute__((force_align_arg_pointer)) MusicThread(void *arg)
+{
+    static short pcm[MUSIC_BUFFERS][MUSIC_FRAMES * 2];
+    static WAVEHDR header[MUSIC_BUFFERS];
+    WAVEFORMATEX format = {WAVE_FORMAT_PCM, 2, MUSIC_RATE, MUSIC_RATE * 4, 4, 16, 0};
+    HWAVEOUT out = NULL;
+    stb_vorbis *v = NULL;
+    unsigned int seen = 0, pos = 0, offset = 0, end_offset = 0;
+    int track = 0, end_track = 0, active = 0, held = 0, silent = 0, i;
+    (void)arg;
+    for (;;) {
+        int start = 0, paused, queued = 0;
+        WaitForSingleObject(g_music.wake, 100);
+        EnterCriticalSection(&g_music.lock);
+        if (g_music.seq != seen) {
+            seen = g_music.seq;
+            start = 1;
+            active = g_music.playing;
+            track = g_music.track;
+            end_track = g_music.end_track;
+            offset = g_music.offset;
+            end_offset = g_music.end_offset;
+        }
+        paused = g_music.paused;
+        LeaveCriticalSection(&g_music.lock);
+        if (start) {
+            if (out) {
+                waveOutReset(out);
+                waveOutRestart(out);    /* a known state; the pause is put back below */
+                held = 0;
+            }
+            if (v)
+                stb_vorbis_close(v);
+            v = NULL;
+            silent = 0;
+            if (active && !out) {
+                MMRESULT r = waveOutOpen(&out, WAVE_MAPPER, &format, (DWORD_PTR)g_music.wake, 0, CALLBACK_EVENT);
+                if (r != MMSYSERR_NOERROR) {
+                    Log("Music: no sound output (waveOutOpen: %u)", r);
+                    out = NULL;
+                }
+                for (i = 0; out && i < MUSIC_BUFFERS; i++) {
+                    header[i].lpData = (LPSTR)pcm[i];
+                    header[i].dwBufferLength = sizeof pcm[i];
+                    waveOutPrepareHeader(out, &header[i], sizeof header[i]);
+                }
+            }
+            if (active && out) {
+                pos = offset;
+                v = OpenTrack(track, offset);
+            }
+            /* without output or file the drive stays "playing": the game would ask again on every frame */
+            silent = active && !v;
+        }
+        if (!out)
+            continue;
+        if (paused != held) {
+            if (paused)
+                waveOutPause(out);
+            else
+                waveOutRestart(out);
+            held = paused;
+        }
+        for (i = 0; i < MUSIC_BUFFERS; i++) {
+            int got = 0, j, volume;
+            if (header[i].dwFlags & WHDR_INQUEUE) {
+                queued++;
+                continue;
+            }
+            while (v && got < MUSIC_FRAMES) {
+                unsigned int limit = track == end_track ? end_offset : WHOLE_TRACK;
+                unsigned int want = MUSIC_FRAMES - got;
+                int n = 0;
+                if (pos < limit) {
+                    if (want > limit - pos)
+                        want = limit - pos;
+                    n = stb_vorbis_get_samples_short_interleaved(v, 2, pcm[i] + 2 * got, (int)want * 2);
+                }
+                if (n > 0) {
+                    got += n;
+                    pos += n;
+                } else {
+                    stb_vorbis_close(v);
+                    v = NULL;
+                    if (track < end_track) {
+                        pos = 0;
+                        v = OpenTrack(++track, 0);
+                        silent = !v;
+                    }
+                }
+            }
+            if (!got)
+                continue;
+            volume = g_music_volume >= MUSIC_FULL ? 0x10000 : (int)(((long long)g_music_volume << 16) / MUSIC_FULL);
+            for (j = 0; j < got * 2; j++)
+                pcm[i][j] = (short)((pcm[i][j] * volume) >> 16);
+            header[i].dwBufferLength = got * 4;
+            if (waveOutWrite(out, &header[i], sizeof header[i]) == MMSYSERR_NOERROR)
+                queued++;
+        }
+        if (active && !silent && !v && !queued) {       /* the last sample has been played */
+            active = 0;
+            EnterCriticalSection(&g_music.lock);
+            if (g_music.seq == seen)
+                g_music.playing = 0;
+            LeaveCriticalSection(&g_music.lock);
+        }
+    }
+    return 0;
+}
+
+static void MusicCommand(int playing, int track, unsigned int offset, int end_track, unsigned int end_offset)
+{
+    EnterCriticalSection(&g_music.lock);
+    g_music.seq++;
+    g_music.playing = playing;
+    g_music.track = track;
+    g_music.offset = offset;
+    g_music.end_track = end_track;
+    g_music.end_offset = end_offset;
+    LeaveCriticalSection(&g_music.lock);
+    if (playing && !g_music.thread) {    /* not in DllMain: under Wine a new thread starts under the loader lock */
+        g_music.thread = CreateThread(NULL, 0, MusicThread, NULL, 0, NULL);
+        if (g_music.thread)
+            SetThreadPriority(g_music.thread, THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+    SetEvent(g_music.wake);
+}
+
+static unsigned int TmsfSamples(DWORD t)
+{
+    return ((MCI_TMSF_MINUTE(t) * 60u + MCI_TMSF_SECOND(t)) * 75u + MCI_TMSF_FRAME(t)) * SECTOR_SAMPLES;
+}
+
+/* The emulated drive. */
+static MCIERROR CdCommand(UINT msg, DWORD_PTR flags, DWORD_PTR param)
+{
+    switch (msg) {
+    case MCI_SET:
+        return 0;                    /* the time format (TMSF, the only one the game asks for) */
+    case MCI_CLOSE:
+    case MCI_STOP:
+        MusicCommand(0, 0, 0, 0, 0);
+        return 0;
+    case MCI_PLAY: {
+        const MCI_PLAY_PARMS *p = (const MCI_PLAY_PARMS *)param;
+        int track, end = MUSIC_LAST;
+        unsigned int end_offset = WHOLE_TRACK;
+        if (!p || !(flags & MCI_FROM))
+            return MCIERR_MISSING_PARAMETER;
+        track = MCI_TMSF_TRACK(p->dwFrom);
+        if (flags & MCI_TO) {        /* a position in a track, or a track's start: up to the one before */
+            end = MCI_TMSF_TRACK(p->dwTo);
+            if (TmsfSamples(p->dwTo))
+                end_offset = TmsfSamples(p->dwTo);
+            else
+                end--;
+        }
+        if (track < MUSIC_FIRST || end > MUSIC_LAST || end < track)
+            return MCIERR_OUTOFRANGE;
+        MusicCommand(1, track, TmsfSamples(p->dwFrom), end, end_offset);
+        return 0;
+    }
+    case MCI_STATUS: {
+        MCI_STATUS_PARMS *p = (MCI_STATUS_PARMS *)param;
+        int track;
+        if (!p || !(flags & MCI_STATUS_ITEM))
+            return MCIERR_MISSING_PARAMETER;
+        track = flags & MCI_TRACK ? (int)p->dwTrack : 0;
+        switch (p->dwItem) {
+        case MCI_STATUS_MEDIA_PRESENT:    p->dwReturn = TRUE; return 0;
+        case MCI_STATUS_NUMBER_OF_TRACKS: p->dwReturn = MUSIC_LAST; return 0;
+        case MCI_STATUS_MODE:             /* paused by the menu reads "playing" too */
+            p->dwReturn = g_music.playing ? MCI_MODE_PLAY : MCI_MODE_STOP;
+            return 0;
+        case MCI_CDA_STATUS_TYPE_TRACK:
+            if (track < 1 || track > MUSIC_LAST)
+                return MCIERR_OUTOFRANGE;
+            p->dwReturn = track < MUSIC_FIRST ? MCI_CDA_TRACK_OTHER : MCI_CDA_TRACK_AUDIO;
+            return 0;
+        case MCI_STATUS_LENGTH: {
+            unsigned int sectors;
+            if (track < 1 || track > MUSIC_LAST)
+                return MCIERR_OUTOFRANGE;
+            sectors = g_track_len[track] / SECTOR_SAMPLES;     /* the data track's is not used: 0 */
+            p->dwReturn = MCI_MAKE_MSF(sectors / (75 * 60), sectors / 75 % 60, sectors % 75);
+            return 0;
+        }
+        }
+        return MCIERR_UNSUPPORTED_FUNCTION;
+    }
+    }
+    return MCIERR_UNRECOGNIZED_COMMAND;
+}
+
+static void TrackLengths(void)
+{
+    int i;
+    for (i = MUSIC_FIRST; i <= MUSIC_LAST; i++)
+        if (!g_track_len[i]) {
+            stb_vorbis *v = OpenTrack(i, 0);
+            if (v) {
+                g_track_len[i] = stb_vorbis_stream_length_in_samples(v);
+                stb_vorbis_close(v);
+            }
+        }
+}
+
+/* In place of mciSendCommandA. */
+static MCIERROR WINAPI __attribute__((force_align_arg_pointer))
+MusicMci(MCIDEVICEID device, UINT msg, DWORD_PTR flags, DWORD_PTR param)
+{
+    int cd_open = msg == MCI_OPEN && param && (flags & MCI_OPEN_TYPE) && (flags & MCI_OPEN_TYPE_ID) &&
+                  LOWORD((DWORD_PTR)((MCI_OPEN_PARMSA *)param)->lpstrDeviceType) == MCI_DEVTYPE_CD_AUDIO;
+    MCIERROR result;
+    if (g_music_files) {
+        if (cd_open) {
+            TrackLengths();
+            ((MCI_OPEN_PARMSA *)param)->wDeviceID = CD_DEVICE;
+            return 0;
+        }
+        return device == CD_DEVICE ? CdCommand(msg, flags, param) : g_mci(device, msg, flags, param);
+    }
+    if (device && device == g_cd_device) {       /* the disc's own audio */
+        if (msg == MCI_PLAY || msg == MCI_STOP || msg == MCI_CLOSE)
+            g_cd_paused = 0;
+        else if (g_cd_paused && msg == MCI_STATUS && param && (flags & MCI_STATUS_ITEM) &&
+                 ((MCI_STATUS_PARMS *)param)->dwItem == MCI_STATUS_MODE) {
+            ((MCI_STATUS_PARMS *)param)->dwReturn = MCI_MODE_PLAY;
+            return 0;
+        }
+    }
+    result = g_mci(device, msg, flags, param);
+    if (cd_open && !result)
+        g_cd_device = ((MCI_OPEN_PARMSA *)param)->wDeviceID;
+    return result;
+}
+
+/* Every frame, on the game's thread: whether the pause menu holds the music. */
+static void MusicPause(int paused)
+{
+    if (g_music_files) {
+        if (paused != g_music.paused) {
+            EnterCriticalSection(&g_music.lock);
+            g_music.paused = paused;
+            LeaveCriticalSection(&g_music.lock);
+            SetEvent(g_music.wake);
+        }
+    } else if (paused && !g_cd_paused && g_cd_device) {
+        MCI_STATUS_PARMS status = {0, 0, MCI_STATUS_MODE, 0};
+        MCI_GENERIC_PARMS generic = {0};
+        if (!g_mci(g_cd_device, MCI_STATUS, MCI_STATUS_ITEM, (DWORD_PTR)&status) && status.dwReturn == MCI_MODE_PLAY)
+            g_cd_paused = !g_mci(g_cd_device, MCI_PAUSE, 0, (DWORD_PTR)&generic);
+    } else if (!paused && g_cd_paused) {
+        MCI_GENERIC_PARMS generic = {0};
+        g_cd_paused = 0;             /* if the drive cannot resume, the game sees it stopped and plays again */
+        g_mci(g_cd_device, MCI_RESUME, 0, (DWORD_PTR)&generic);
+    }
+}
+
+/* The mixer for the emulated drive: one device with the CD's line and its volume. */
+static UINT WINAPI CdMixerNumDevs(void) { return 1; }
+
+static MMRESULT WINAPI CdMixerDevCaps(UINT_PTR id, LPMIXERCAPSA caps, UINT size)
+{
+    (void)id;
+    if (caps)
+        memset(caps, 0, size);
+    return MMSYSERR_NOERROR;
+}
+
+static MMRESULT WINAPI CdMixerOpen(LPHMIXER mixer, UINT id, DWORD_PTR callback, DWORD_PTR instance, DWORD flags)
+{
+    (void)id; (void)callback; (void)instance; (void)flags;
+    if (mixer)
+        *mixer = CD_MIXER;
+    return MMSYSERR_NOERROR;
+}
+
+static MMRESULT WINAPI CdMixerClose(HMIXER mixer)
+{
+    (void)mixer;
+    return MMSYSERR_NOERROR;
+}
+
+static MMRESULT WINAPI CdMixerLineInfo(HMIXEROBJ mixer, LPMIXERLINEA line, DWORD flags)
+{
+    (void)mixer; (void)flags;
+    if (!line || line->dwComponentType != MIXERLINE_COMPONENTTYPE_SRC_COMPACTDISC)
+        return MIXERR_INVALLINE;
+    line->dwLineID = CD_CONTROL;
+    line->cChannels = 2;
+    line->cControls = 1;
+    return MMSYSERR_NOERROR;
+}
+
+static MMRESULT WINAPI CdMixerLineControls(HMIXEROBJ mixer, LPMIXERLINECONTROLSA controls, DWORD flags)
+{
+    MIXERCONTROLA *c;
+    (void)mixer; (void)flags;
+    if (!controls || !(c = controls->pamxctrl) || controls->cbmxctrl < sizeof *c)
+        return MMSYSERR_INVALPARAM;
+    memset(c, 0, sizeof *c);
+    c->cbStruct = sizeof *c;
+    c->dwControlID = CD_CONTROL;
+    c->dwControlType = MIXERCONTROL_CONTROLTYPE_VOLUME;
+    c->Bounds.dwMaximum = 0xFFFF;
+    return MMSYSERR_NOERROR;
+}
+
+static MMRESULT WINAPI CdMixerSet(HMIXEROBJ mixer, LPMIXERCONTROLDETAILS d, DWORD flags)
+{
+    DWORD value;
+    (void)mixer; (void)flags;
+    if (!d || d->cbDetails < sizeof value || !d->paDetails)
+        return MMSYSERR_INVALPARAM;
+    value = *(const DWORD *)d->paDetails;
+    g_music_volume = value > 0xFFFF ? 0xFFFF : (LONG)value;
+    {                                                                   /* TEMP: the values the game sets */
+        static int lines;
+        if (lines++ < 40)
+            Log("TEMP music volume %#lx", (unsigned long)value);
+    }
+    return MMSYSERR_NOERROR;
+}
+
+static MMRESULT WINAPI CdMixerGet(HMIXEROBJ mixer, LPMIXERCONTROLDETAILS d, DWORD flags)
+{
+    (void)mixer; (void)flags;
+    if (!d || d->cbDetails < sizeof(DWORD) || !d->paDetails)
+        return MMSYSERR_INVALPARAM;
+    *(DWORD *)d->paDetails = g_music_volume;
+    return MMSYSERR_NOERROR;
+}
+
+/* Whether the import slot holds winmm's function (the game folder's winmm.dll, the ASI loader, or the system's). */
+static int HoldsWinmm(unsigned int slot, const char *name)
+{
+    void *f = *(void **)(UINT_PTR)slot;
+    DWORD base;
+    return f && (f == (void *)GetProcAddress(GetModuleHandleA("winmm.dll"), name) ||
+                 !lstrcmpiA(ModName((DWORD)(UINT_PTR)f, &base), "winmm.dll"));
+}
+
+/* 1 = the music comes from the files, 0 = the CD's own audio (hooked for the pause), -1 = nothing changed. */
+static int PatchMusic(void)
+{
+    static const unsigned char call[6] = {0xFF, 0x15, 0x2C, 0x65, 0xAE, 0x00};
+    static const struct { unsigned int slot; const char *name; const void *hook; } mixer[8] = {
+        {0x00AE6504u, "mixerGetLineControlsA", (const void *)CdMixerLineControls},
+        {0x00AE6508u, "mixerGetLineInfoA", (const void *)CdMixerLineInfo},
+        {0x00AE650Cu, "mixerOpen", (const void *)CdMixerOpen},
+        {0x00AE6510u, "mixerGetDevCapsA", (const void *)CdMixerDevCaps},
+        {0x00AE6514u, "mixerGetNumDevs", (const void *)CdMixerNumDevs},
+        {0x00AE6518u, "mixerClose", (const void *)CdMixerClose},
+        {0x00AE651Cu, "mixerSetControlDetails", (const void *)CdMixerSet},
+        {0x00AE6520u, "mixerGetControlDetailsA", (const void *)CdMixerGet}};
+    char v[16], path[MAX_PATH];
+    int i, files = 1;
+    DWORD old;
+    if (memcmp((const void *)MCI_MODE_CALL, call, sizeof call) || !HoldsWinmm(IAT_MCI, "mciSendCommandA"))
+        return -1;
+    GetPrivateProfileStringA("BuggyTweaks", "MusicFiles", "auto", v, sizeof v, g_ini);
+    if (!lstrcmpiA(v, "off"))
+        files = 0;
+    for (i = MUSIC_FIRST; files && i <= MUSIC_LAST; i++) {
+        TrackPath(i, path);
+        if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+            Log("Music: %s is not there", path);
+            files = 0;
+        }
+    }
+    for (i = 0; files && i < 8; i++)
+        if (!HoldsWinmm(mixer[i].slot, mixer[i].name)) {
+            Log("Music: the import of %s is not as expected, files not used", mixer[i].name);
+            files = 0;
+        }
+    InitializeCriticalSection(&g_music.lock);
+    g_music.wake = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!g_music.wake || !VirtualProtect((void *)IAT_MCI, 4, PAGE_READWRITE, &old))
+        return -1;
+    g_mci = (MciCommand)*(void **)IAT_MCI;
+    *(void **)IAT_MCI = (void *)MusicMci;
+    VirtualProtect((void *)IAT_MCI, 4, old, &old);
+    g_music_ok = 1;
+    if (files && VirtualProtect((void *)mixer[0].slot, sizeof mixer / sizeof *mixer * 4, PAGE_READWRITE, &old)) {
+        for (i = 0; i < 8; i++)
+            *(const void **)(UINT_PTR)mixer[i].slot = mixer[i].hook;
+        VirtualProtect((void *)mixer[0].slot, sizeof mixer / sizeof *mixer * 4, old, &old);
+        g_music_files = 1;
+    }
+    return g_music_files;
 }
 
 static int PatchExit(void)
@@ -6545,6 +7032,13 @@ static int PatchInterpolation(void)
     return 1;
 }
 
+static int On(const char *key)      /* an on/off key, off by default */
+{
+    char v[8];
+    GetPrivateProfileStringA("BuggyTweaks", key, "off", v, sizeof v, g_ini);
+    return lstrcmpiA(v, "on") == 0;
+}
+
 static int Wanted(const char *key)  /* an on/off key, on by default */
 {
     char v[8];
@@ -6807,6 +7301,7 @@ static void ApplyIni(void)
     g_depthbuf = g_persp && Wanted("DepthBuffer");
     g_zskip = Wanted("DepthSkip");
     g_sort = Wanted("SortByTexture");
+    g_pause_music = On("PauseMusic");
     if (g_fov_ok)
         SetFov(ReadFov(), 0);
 }
@@ -6822,7 +7317,8 @@ static void IniPoll(void)
         return;
     ApplyIni();
     Log("INI read again: LogicRate %d, native %d, %d frames per second, steady camera %d, steady cars %d, "
-        "depth buffer %d, sort %d, field of view %d (0 = auto)", g_rate, g_native, g_fps, g_steadycam, g_steadycars, g_depthbuf, g_sort, g_fov);
+        "depth buffer %d, sort %d, field of view %d (0 = auto), pause music %d", g_rate, g_native, g_fps, g_steadycam,
+        g_steadycars, g_depthbuf, g_sort, g_fov, g_pause_music);
 }
 
 #define MENU_ITEM     0x004A23DCu   /* int: highlighted item of the pause menu, 1 to 6, 0 closed; 7: the mod's */
@@ -6848,22 +7344,22 @@ static void IniPoll(void)
 #define SOUND_MOVE    0x2C
 #define MENU_WORD     0x0045DDD2u   /* cdecl (font, x, y, string number, ...): draws a line of the pause menu */
 
-enum { O_FPS, O_INTERP, O_CAMERA, O_CARS, O_DEPTH, O_SORT, O_FOV, O_BACK, O_N };
+enum { O_FPS, O_INTERP, O_CAMERA, O_CARS, O_DEPTH, O_SORT, O_FOV, O_PAUSE, O_BACK, O_N };
 static int g_page, g_row;           /* the mod's page is open, and its highlighted row */
 
 /* The game's font has capitals without accents here (its small letters are its accented glyphs). */
 static const char *const g_label[6][O_N] = {
-    {"FPS", "INTERPOLATION", "STEADY CAMERA", "STEADY CARS", "DEPTH BUFFER", "SORT TEXTURES", "FIELD OF VIEW", "BACK"},
+    {"FPS", "INTERPOLATION", "STEADY CAMERA", "STEADY CARS", "DEPTH BUFFER", "SORT TEXTURES", "FIELD OF VIEW", "PAUSE MUSIC", "BACK"},
     {"FPS", "INTERPOLATION", "CAMERA STABLE", "VOITURES STABLES", "TAMPON Z", "TRI DES TEXTURES", "CHAMP DE VISION",
-     "RETOUR"},
+     "MUSIQUE EN PAUSE", "RETOUR"},
     {"FPS", "INTERPOLATION", "RUHIGE KAMERA", "RUHIGE AUTOS", "TIEFENPUFFER", "TEXTUREN SORT.", "SICHTFELD",
-     "ZURUCK"},
+     "MUSIKPAUSE", "ZURUCK"},
     {"FPS", "INTERPOLACION", "CAMARA ESTABLE", "COCHES ESTABLES", "BUFFER DE PROF.", "ORDENAR TEXTURAS",
-     "CAMPO DE VISION", "VOLVER"},
+     "CAMPO DE VISION", "PAUSAR MUSICA", "VOLVER"},
     {"FPS", "INTERPOLAZIONE", "CAMERA STABILE", "AUTO STABILI", "BUFFER DI PROF.", "ORDINA TEXTURE", "CAMPO VISIVO",
-     "INDIETRO"},
+     "PAUSA MUSICA", "INDIETRO"},
     {"FPS", "INTERPOLACAO", "CAMARA ESTAVEL", "CARROS ESTAVEIS", "BUFFER DE PROF.", "ORDENAR TEXTURAS",
-     "CAMPO DE VISAO", "VOLTAR"}};
+     "CAMPO DE VISAO", "PAUSAR MUSICA", "VOLTAR"}};
 static const char *const g_onoff[6][2] = {{"OFF", "ON"}, {"NON", "OUI"}, {"AUS", "EIN"}, {"NO", "SI"}, {"NO", "SI"},
                                           {"NAO", "SIM"}};
 
@@ -6929,15 +7425,17 @@ static void OptionText(int row, char *out, int size)
     case O_DEPTH:  ok = g_persp;     on = g_depthbuf; break;
     case O_SORT:   ok = g_persp;     on = g_sort; break;
     case O_FOV:    ok = g_fov_ok;    value = g_fov ? g_fov : FovDefaultOf(FovNatural()); break;
+    case O_PAUSE:  ok = g_music_ok;  on = g_pause_music; break;
     default:       snprintf(out, size, "%s", g_label[l][row]); return;
     }
     {   /* the defaults: 60 fps, interpolation to 120, steady camera and cars, depth buffer, sorting on, the screen's
-         * view */
+         * view, music paused in the menu */
         int is_default = 0;
         switch (row) {
         case O_FPS:    is_default = value == 60; break;
         case O_INTERP: is_default = on < 0 && value == 120; break;
         case O_FOV:   is_default = !g_fov; break;
+        case O_PAUSE: is_default = on == 0; break;
         default:      is_default = on > 0; break;
         }
         const char *d = ok && is_default ? g_default[l] : "";
@@ -7008,6 +7506,11 @@ static void Change(int row, int dir)
         g_sort = !g_sort;
         IniSet("SortByTexture", g_sort ? "on" : "off");
         break;
+    case O_PAUSE:
+        if (!g_music_ok) return;
+        g_pause_music = !g_pause_music;
+        IniSet("PauseMusic", g_pause_music ? "on" : "off");
+        break;
     case O_FOV:
         if (!g_fov_ok) return;
         v = FovDefaultOf(FovNatural());
@@ -7075,9 +7578,16 @@ static void GameMenu(int split)
         *(volatile int *)MENU_ITEM = MenuOrder(before, after, up, down, InLevel());
 }
 
+static void MusicPoll(void)
+{
+    if (g_music_ok)
+        MusicPause(g_pause_music && Word(MENU_ITEM) && g_frame - g_menu_seen <= 2);
+}
+
 /* In place of the two calls of the pause menu's frame. */
 static void __cdecl __attribute__((force_align_arg_pointer)) ModMenu(int split)
 {
+    g_menu_seen = g_frame;
     {                                                                                   /* TEMP */
         static int last_item = -1, last_page = -1, lines;
         if ((Word(MENU_ITEM) != last_item || g_page != last_page) && lines < 200) {
@@ -7434,10 +7944,18 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             Log("Start-up: worker thread suspended only after its start-up (no hang)");
         else
             Log("Worker thread code not as expected: left as it is");
-        if (PatchMixer())
-            Log("CD volume: repeated mixer settings left out");
-        else
-            Log("CD volume call not as expected: left as it is");
+        g_pause_music = On("PauseMusic");
+        switch (PatchMusic()) {
+        case 1:  Log("Music: from the files in Music (the CD drive and its volume are the mod's)"); break;
+        case 0:  Log("Music: the CD's own audio"); break;
+        default: Log("Music: CD audio code not as expected, left as it is");
+        }
+        if (!g_music_files) {
+            if (PatchMixer())
+                Log("CD volume: repeated mixer settings left out");
+            else
+                Log("CD volume call not as expected: left as it is");
+        }
         if (!PatchMessageBox())
             Log("MessageBoxA import not as expected: message boxes not logged");
         if (PatchExit())
