@@ -76,6 +76,7 @@ Probado en un monitor 32:9 (3840x1080). La forma de la imagen se lee de `dgVoodo
 - Menos trabajo para dgVoodoo2: se agrupan los polígonos por textura y se omiten las llamadas repetidas.
 - El juego ajustaba el volumen del CD una y otra vez y eso lo frenaba; las repeticiones se omiten.
 - El renderizador 3dfx se puede usar con el escritorio a 32 bits (el juego exigía 16).
+- La música puede salir de archivos, para [jugar sin el CD](#jugar-sin-el-cd), y se puede pausar en el menú de pausa.
 - Ya no se queda colgado al arrancar bajo Wine (pasaba más o menos 1 de cada 6 veces) ni al cerrarse.
 
 ### Menú de pausa
@@ -92,6 +93,7 @@ español, italiano y portugués).
 | BUFFER DE PROF. | `DepthBuffer` | Lo que está más cerca tapa lo que está detrás. |
 | ORDENAR TEXTURAS | `SortByTexture` | Optimización: misma imagen, menos trabajo. |
 | CAMPO DE VISION | `FieldOfView` | De 60° a 170°, de 5 en 5. |
+| PAUSAR MUSICA | `PauseMusic` | Pausa la música en el menú de pausa, como en PlayStation. Desactivada por defecto, como en PC. |
 
 Izquierda y derecha cambian el valor, y «(POR DEFECTO)» marca el valor por defecto. **Cada cambio se aplica al instante
 y se guarda en el `.ini`**, y si cambias estas opciones en el `.ini` con el juego abierto, se aplican en menos de un
@@ -116,12 +118,13 @@ lo aplican; el log indica lo que no se pudo aplicar.
 
 ## Instalación
 
-Todavía no hay releases (están planeados), así que por ahora hay que
+Descarga `BuggyTweaks-1.0.zip` desde [Releases](https://github.com/MathiusSolis/buggy-tweaks/releases/latest) y descomprímelo. Trae `BuggyTweaks.asi`,
+`BuggyTweaks.ini`, `README.md`, `README.es.md`, `LICENSE` y `tools/extract-music.sh`. Si prefieres, puedes
 [compilarlo desde el código](#compilar-desde-el-código).
 
 Requisitos:
 - El juego instalado, y su CD puesto al jugar (sirve una imagen montada; la música es audio de CD, así que la imagen
-  tiene que incluir las pistas de audio). El mod no salta ninguna protección.
+  tiene que incluir las pistas de audio). También se puede [jugar sin el CD](#jugar-sin-el-cd).
 - Un cargador de ASI: [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/latest), la
   versión de 32 bits ([descarga directa](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/latest/download/Ultimate-ASI-Loader.zip)).
   Cambia el nombre de su `dinput8.dll` a **`winmm.dll`**.
@@ -144,13 +147,14 @@ Pasos:
    Cierra el juego y vuelve a abrirlo.
 6. Revisa `BuggyTweaks.log`, que aparece junto al `.asi`, por ejemplo:
    ```
-   BuggyTweaks 0.14.1
+   BuggyTweaks 1.0
    Game speed: 60 logic steps per second, one frame per step
    3dfx renderer: 32-bit desktop accepted
    Picture shape 3.556 (desktop 3840x1080): dgVoodoo.conf, ScalingMode stretched: the desktop's shape
    Subpixel precision: 3D screen coordinates x8 (H 480 for x, 1280 for y), near points drawn from z 80, 2617 patches
    Perspective correction: depth recorded at 164 projections
    Pause menu: BUGGYTWEAKS item added; INI changes are picked up while running
+   Music: the CD's own audio
    ```
 
 Para desinstalar el mod, borra `BuggyTweaks.asi`.
@@ -176,6 +180,29 @@ El instalador del CD es antiguo. Así funcionó con GE-Proton:
 2. Crea un prefijo de 64 bits y pon la versión de Windows en Windows 98 (clave `HKEY_CURRENT_USER\Software\Wine`,
    valor `Version` = `win98`).
 3. Ejecuta `setup.exe` del CD y elige la instalación **Maximum**.
+
+## Jugar sin el CD
+
+El juego no tiene protección anticopia: del disco solo necesita dos videos y la música. Con tu propio disco (o su
+imagen) puedes pasar todo al disco duro:
+
+1. **Videos:** copia `Avi\e_avi\Buggy.avi` y `Avi\e_avi\Outro.avi` del CD a `Avi\e_avi`, dentro de la carpeta del
+   juego.
+2. **`Config.ini`** (en la carpeta del juego): cambia `SourcePath` para que apunte a la carpeta del juego, por ejemplo
+   `SourcePath=C:\Program Files\Gremlin Interactive\Buggy`.
+3. **Registro:** en la clave `HKEY_LOCAL_MACHINE\SOFTWARE\Gremlin Interactive\Buggy\1.0` (en Windows de 64 bits y en
+   Wine está en `SOFTWARE\Wow6432Node\Gremlin Interactive\Buggy\1.0`), pon esa misma carpeta en el valor `Src`. Se
+   edita con `regedit` (en Wine, el del prefijo del juego).
+4. **Música:** con una imagen cue/bin del disco y ffmpeg instalado, ejecuta desde la carpeta donde descomprimiste el
+   zip:
+   ```sh
+   sh tools/extract-music.sh <imagen.cue> "<carpeta del juego>/Music"
+   ```
+   Crea los archivos `Track02.ogg` a `Track11.ogg` en la carpeta `Music` del juego.
+
+Después puedes sacar el CD. Con los diez archivos, la música y su volumen salen de ellos (con `MusicFiles = auto`) y el
+log dice `Music: from the files in Music`; si no están, el juego usa el audio del CD como siempre. Probado en Linux: el
+juego funciona sin el disco, con sus efectos y su música.
 
 ## Problemas conocidos y pendientes
 
@@ -207,6 +234,7 @@ FieldOfView = auto
 | `Aspect` | `auto` (según `dgVoodoo.conf`), `ancho:alto` (como `21:9`) o un número (como `2.37`). |
 | `FieldOfView` | `auto` o grados horizontales, de 60 a 170. |
 | `SteadyCamera`, `SteadyCars`, `DepthBuffer`, `SortByTexture` | `on` u `off`. |
+| `PauseMusic` | `off` (por defecto) u `on`: pausa la música en el menú de pausa. |
 
 Opciones avanzadas, que no están en el menú:
 
@@ -219,9 +247,10 @@ Opciones avanzadas, que no están en el menú:
 | `FineCamera`, `FineSubdivision`, `PlanarSubdivision`, `BothHalves`, `ExactCars` | Cada arreglo del 3D por separado. |
 | `DepthSkip` | Optimización del búfer de profundidad. |
 | `RenderThread` | `2` = hilo de dibujo; `0` = como el original. |
+| `MusicFiles` | `auto` = música desde los archivos de `Music`, si están; `off` = siempre el audio del CD. |
 
-`LogicRate`, `NativeFPS`, `FrameRate`, `FieldOfView`, `SteadyCamera`, `SteadyCars`, `DepthBuffer`, `DepthSkip` y
-`SortByTexture` se aplican con el juego abierto; las demás, al volver a abrirlo.
+`LogicRate`, `NativeFPS`, `FrameRate`, `FieldOfView`, `SteadyCamera`, `SteadyCars`, `DepthBuffer`, `DepthSkip`,
+`SortByTexture` y `PauseMusic` se aplican con el juego abierto; las demás, al volver a abrirlo.
 
 ## Compilar desde el código
 
@@ -268,6 +297,7 @@ Parches para otros juegos: [pc-game-tweaks](https://github.com/MathiusSolis/pc-g
 
 - [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader), de ThirteenAG.
 - [dgVoodoo 2](https://github.com/dege-diosg/dgVoodoo2), de Dege.
+- [stb_vorbis](https://github.com/nothings/stb), de Sean Barrett (dominio público o MIT), para reproducir la música.
 - Herramientas: Ghidra, GNU binutils / MinGW-w64.
 
 ## Licencia

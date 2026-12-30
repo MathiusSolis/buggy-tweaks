@@ -74,6 +74,7 @@ Tested on a 32:9 monitor (3840x1080). The picture shape is read from `dgVoodoo.c
 - Less work for dgVoodoo2: polygons are grouped by texture and repeated calls are skipped.
 - The game set the CD volume over and over, which stalled it; the repeats are left out.
 - The 3dfx renderer can be used with a 32-bit desktop (the game demanded 16).
+- The music can come from files, to [play without the CD](#play-without-the-cd), and it can be paused in the pause menu.
 - No more hangs on start-up under Wine (it happened about one time in six) or on quitting.
 
 ### Pause menu
@@ -90,6 +91,7 @@ Italian and Portuguese).
 | DEPTH BUFFER | `DepthBuffer` | Nearer surfaces hide what is behind them. |
 | SORT TEXTURES | `SortByTexture` | Optimisation: same picture, less work. |
 | FIELD OF VIEW | `FieldOfView` | 60° to 170°, in steps of 5. |
+| PAUSE MUSIC | `PauseMusic` | Pauses the music in the pause menu, as on PlayStation. Off by default, as on PC. |
 
 Left and right change the value, and "(DEFAULT)" marks the default. **Every change applies at once and is saved to the
 `.ini`**, and if you change these options in the `.ini` while the game is running, they apply within a second.
@@ -112,12 +114,13 @@ when it does not match; the log says what could not be applied.
 
 ## Installation
 
-There are no releases yet (they are planned), so for now you have to
+Download `BuggyTweaks-1.0.zip` from [Releases](https://github.com/MathiusSolis/buggy-tweaks/releases/latest) and unzip it. It holds `BuggyTweaks.asi`,
+`BuggyTweaks.ini`, `README.md`, `README.es.md`, `LICENSE` and `tools/extract-music.sh`. If you prefer, you can
 [build it from source](#building-from-source).
 
 Requirements:
 - The game, installed, with its CD in while playing (a mounted image is fine; the music is CD audio, so the image must
-  include the audio tracks). The mod does not bypass any protection.
+  include the audio tracks). You can also [play without the CD](#play-without-the-cd).
 - An ASI loader: [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/latest), the 32-bit
   build ([direct download](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/latest/download/Ultimate-ASI-Loader.zip)).
   Rename its `dinput8.dll` to **`winmm.dll`**.
@@ -140,13 +143,14 @@ Steps:
    start the game again.
 6. Check `BuggyTweaks.log`, which appears next to the `.asi`, for example:
    ```
-   BuggyTweaks 0.14.1
+   BuggyTweaks 1.0
    Game speed: 60 logic steps per second, one frame per step
    3dfx renderer: 32-bit desktop accepted
    Picture shape 3.556 (desktop 3840x1080): dgVoodoo.conf, ScalingMode stretched: the desktop's shape
    Subpixel precision: 3D screen coordinates x8 (H 480 for x, 1280 for y), near points drawn from z 80, 2617 patches
    Perspective correction: depth recorded at 164 projections
    Pause menu: BUGGYTWEAKS item added; INI changes are picked up while running
+   Music: the CD's own audio
    ```
 
 To uninstall the mod, delete `BuggyTweaks.asi`.
@@ -172,6 +176,29 @@ The CD's installer is old. This is what worked with GE-Proton:
 2. Create a 64-bit prefix and set the Windows version to Windows 98 (key `HKEY_CURRENT_USER\Software\Wine`, value
    `Version` = `win98`).
 3. Run the CD's `setup.exe` and choose the **Maximum** installation.
+
+## Play without the CD
+
+The game has no copy protection: from the disc it only needs two videos and the music. With your own disc (or an image
+of it) you can move all of it to the hard drive:
+
+1. **Videos:** copy `Avi\e_avi\Buggy.avi` and `Avi\e_avi\Outro.avi` from the CD to `Avi\e_avi`, inside the game
+   folder.
+2. **`Config.ini`** (in the game folder): change `SourcePath` so that it points to the game folder, for example
+   `SourcePath=C:\Program Files\Gremlin Interactive\Buggy`.
+3. **Registry:** in the key `HKEY_LOCAL_MACHINE\SOFTWARE\Gremlin Interactive\Buggy\1.0` (on 64-bit Windows and on
+   Wine it is `SOFTWARE\Wow6432Node\Gremlin Interactive\Buggy\1.0`), set the value `Src` to that same folder. Edit it
+   with `regedit` (on Wine, the one of the game's prefix).
+4. **Music:** with a cue/bin image of the disc and ffmpeg installed, run this from the folder where you unzipped the
+   release:
+   ```sh
+   sh tools/extract-music.sh <image.cue> "<game folder>/Music"
+   ```
+   It creates `Track02.ogg` to `Track11.ogg` in the game's `Music` folder.
+
+After that you can take the CD out. With the ten files, the music and its volume come from them (with
+`MusicFiles = auto`) and the log says `Music: from the files in Music`; without them, the game uses the CD audio as
+usual. Tested on Linux: the game runs without the disc, with its sound effects and music.
 
 ## Known issues and pending work
 
@@ -203,6 +230,7 @@ FieldOfView = auto
 | `Aspect` | `auto` (from `dgVoodoo.conf`), `width:height` (such as `21:9`) or a number (such as `2.37`). |
 | `FieldOfView` | `auto`, or horizontal degrees from 60 to 170. |
 | `SteadyCamera`, `SteadyCars`, `DepthBuffer`, `SortByTexture` | `on` or `off`. |
+| `PauseMusic` | `off` (default) or `on`: pauses the music in the pause menu. |
 
 Advanced options, not in the menu:
 
@@ -215,9 +243,10 @@ Advanced options, not in the menu:
 | `FineCamera`, `FineSubdivision`, `PlanarSubdivision`, `BothHalves`, `ExactCars` | Each 3D fix on its own. |
 | `DepthSkip` | Depth buffer optimisation. |
 | `RenderThread` | `2` = render thread; `0` = as the original. |
+| `MusicFiles` | `auto` = music from the files in `Music`, if they are there; `off` = always the CD audio. |
 
-`LogicRate`, `NativeFPS`, `FrameRate`, `FieldOfView`, `SteadyCamera`, `SteadyCars`, `DepthBuffer`, `DepthSkip` and
-`SortByTexture` apply while the game is running; the others, the next time it starts.
+`LogicRate`, `NativeFPS`, `FrameRate`, `FieldOfView`, `SteadyCamera`, `SteadyCars`, `DepthBuffer`, `DepthSkip`,
+`SortByTexture` and `PauseMusic` apply while the game is running; the others, the next time it starts.
 
 ## Building from source
 
@@ -264,6 +293,7 @@ Patches for other games: [pc-game-tweaks](https://github.com/MathiusSolis/pc-gam
 
 - [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) by ThirteenAG.
 - [dgVoodoo 2](https://github.com/dege-diosg/dgVoodoo2) by Dege.
+- [stb_vorbis](https://github.com/nothings/stb) by Sean Barrett (public domain or MIT), which plays the music.
 - Tools: Ghidra, GNU binutils / MinGW-w64.
 
 ## License
