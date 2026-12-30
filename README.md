@@ -8,8 +8,14 @@
 
 **English** · [Español](README.es.md)
 
-**buggy-tweaks** makes **Buggy** (PC, 1998, Gremlin Interactive) work well on current systems: at the right speed,
-without the PlayStation-style trembling and swimming textures, smooth at high frame rates and on wide screens.
+**buggy-tweaks** improves **Buggy** (PC, 1998, Gremlin Interactive): at the right speed, without the PlayStation-style
+trembling and swimming textures, smooth at high frame rates and on wide screens.
+
+> [!IMPORTANT]
+> buggy-tweaks does not make the game run on current systems: [dgVoodoo 2](https://github.com/dege-diosg/dgVoodoo2)
+> does that, handling the game's 3dfx (Glide) renderer. buggy-tweaks works on top of it. Without dgVoodoo, the game
+> starts on Windows XP but with graphical errors, and from Windows 7 on it does not even start. With dgVoodoo and
+> buggy-tweaks it has only been tested on Linux (Wine/Proton), not on Windows yet.
 
 ## What it does
 
@@ -62,7 +68,7 @@ The game has no wide-screen support: the 4:3 picture is stretched.
 Tested on a 32:9 monitor (3840x1080). The picture shape is read from `dgVoodoo.conf` (see
 [Picture shape](#picture-shape)).
 
-### Performance and fixes for current systems
+### Performance and other fixes
 
 - **Render thread:** Glide calls move to a second thread, so the game's thread does not carry dgVoodoo2's work.
 - Less work for dgVoodoo2: polygons are grouped by texture and repeated calls are skipped.
