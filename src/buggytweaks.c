@@ -3,8 +3,9 @@
  * Game speed. The game's frame limiter (FUN_00404760) waits in a busy loop on GetTickCount until enough 14 ms logic
  * steps have passed (2 per frame in a race, so about 35 fps), runs that many steps and drops the time left over.
  * The race then ran at about 57 steps per second, changing with the frame rate and the monitor. The mod replaces
- * the waiting part: steps of exactly 1/LogicRate s measured with QueryPerformanceCounter, keeping the time left
- * over, one frame per step.
+ * the waiting part: steps of exactly 1/LogicRate s (60) measured with QueryPerformanceCounter, keeping the time left
+ * over. The game builds one frame per step; how many of them are shown is the frame rate's matter (below) and never
+ * changes the speed.
  *
  * 3dfx renderer on a 32-bit desktop. The Glide renderer opens the game windowed (a Voodoo card drew over it), so its
  * DirectDraw setup uses the desktop's depth, and the game refused anything but a 16-bit desktop, which modern
@@ -17,10 +18,17 @@
  *
  * Wide screens (3D). The game projects like the PlayStation's GTE onto a virtual 320x256 screen with a projection
  * distance H = 160, the same for x and y; the renderer scales that screen to the chosen resolution, and dgVoodoo2 to
- * the desktop. On a wider screen the picture is stretched. For Hor+ the 164 places that compute the screen x
- * (H * view x / z, all "mov eax,[0xAE58E4]; imul eax,[0xAE58BC]") read the mod's own H / k instead, k being the
- * desktop's shape over 4:3; y keeps H. The camera's culling (half width of the view for the ground tiles, radius of
+ * the desktop (or to the shape its settings keep). On a wider picture it is stretched. For Hor+ the 164 places that
+ * compute the screen x (H * view x / z, all "mov eax,[0xAE58E4]; imul eax,[0xAE58BC]") read the mod's own H / k
+ * instead, k being the shape of the presented picture over 4:3; y keeps H. The camera's culling (half width of the view for the ground tiles, radius of
  * the cone for objects) widens to match, so nothing vanishes at the new edges.
+ *
+ * Shape of the picture (INI Aspect). With the 3dfx renderer the shape is what dgVoodoo presents, read at start from
+ * dgVoodoo.conf next to the game (dgVoodoo applies it at start too): ScalingMode "stretched" fills the desktop, the
+ * "stretched_4_3" modes give 4:3; with the others the picture keeps the shape of [Glide] Resolution: WxH is that
+ * shape, "desktop" and "max" the desktop's, and "unforced", a multiplier ("2x") or integer scaling ("max_isf") the
+ * game's own 4:3 (no Hor+). Without that file, or with another renderer, the desktop's shape is used. INI Aspect =
+ * w:h or a number overrides all of this.
  *
  * Wide screens (2D). The game walks each drawing list with FUN_004929A0, which hands every primitive to the
  * renderer; the 3dfx renderer (r_3dfx2.dll) turns it into float screen vertices appended to one batch, drawn at the
@@ -174,43 +182,83 @@
  * then fails against it or is drawn over, whichever comes first). Everything else that overlaps (semi-transparent,
  * coplanar, drawn without depth, HUD) keeps the game's order. The look back is bounded (SORT_RUNS, SORT_CHECKS).
  *
- * Interpolation (INI FrameRate). The logic stays at LogicRate steps per second with one frame of the game's own per step;
- * between two of those, FrameRate / LogicRate - 1 more frames are rendered for real, with the camera and the cars
- * between the two steps' drawn poses. The game draws a step's frame and shows it at the next step (PutDispEnv, right
- * after the limiter), so the time in between is free for them and no delay is added. At the limiter's return (the three
- * calls in FUN_00407F8E), with the next step's frame already built: the finished frame is shown, and for each
- * intermediate one the game's data goes back to what it was when that step's scene building started (so every counter,
- * particle, sprite animation and random number is the same), the three 3D builders run again (sky, world, effects)
- * with the poses in between into the other buffer's ordering table and primitives, the list is walked as the game
- * does, the game's data is put back, and the step's own 2D list (HUD, pop-ups) is walked as it is. Sounds are not
- * started again. Races only: menus, pause, split screen, network games and camera cuts stay at the step rate.
+ * Frame rate (INI NativeFPS and FrameRate). The display's ticks, NativeFPS or FrameRate a second, are laid over the
+ * logic steps with exact integer places (Ticks), so nothing drifts. NativeFPS = 30 or 35 are the game's own frames
+ * only: a step's frame is shown when a tick falls in its time on screen (every second step at 30; 7 of 12, unevenly,
+ * at 35), and a step that is not shown is not drawn either: its 3D and 2D lists are not walked (DrawOTag3D,
+ * ShownOTag2D) and the flip that would have shown it is left out (ShowFrame). Its logic and scene building run as
+ * always. In races, the pause menu, split screen and network games alike; the front-end menus stay at 60.
  *
- * Pacing. Times from the moment a step falls due (16.7 ms apart at 60): the last step's frame is shown at 0; the
- * intermediate frame is rendered and shown at the middle, 8.3; then the game draws the step's frame, runs the next
- * step's logic and builds its scene, and waits until 16.7. An intermediate frame is left out only when what is late
- * already, plus its usual cost, plus the game's own usual work, would make the next step more than an eighth of a step
- * late (the 75th percentile of the last 32, so one hitch does not count). It is shown late rather than dropped, and
- * earlier than the middle when the game's work needs the time after it.
+ * Interpolation (FrameRate, only with NativeFPS = 60). Each tick in a step's time gets a frame: the step's own at its
+ * start (alpha 0), and at any other place one rendered for real with the camera and the cars that fraction of the way
+ * between the last two steps' drawn poses. A step whose start has no tick is not drawn by the game (at 75, three
+ * steps of four: all their frames are intermediate ones). The game draws a step's frame and shows it at the next step
+ * (PutDispEnv, right after the limiter), so the time in between is free for them and no delay is added. At the
+ * limiter's return (the three calls in FUN_00407F8E), with the next step's frame already built: the finished frame is
+ * shown, and for each intermediate one the game's data goes back to what it was when that step's scene building
+ * started (so every counter, particle, sprite animation and random number is the same), the three 3D builders run
+ * again (sky, world, effects) with the poses in between into the other buffer's ordering table and primitives, the
+ * list is walked as the game does, the game's data is put back, and the step's own 2D list (HUD, pop-ups) is walked
+ * as it is. Sounds are not started again. Races only: menus, pause, split screen, network games and camera cuts show
+ * the step's own frames.
+ *
+ * Pacing. Times from the moment a step falls due (16.7 ms apart at 60): a tick at place p of the step is due p / fps
+ * of a step later. With the render thread each swap carries its time and that thread holds it until then, while the
+ * game's thread goes on (rendering the next intermediate frame, drawing the step's frame, running the logic), at most
+ * two swaps ahead: at 75, 144 or 165 the frames are 13.3, 6.9 or 6.1 ms apart although the steps are not a multiple
+ * of that. Without it the game's thread waits itself, and shows a frame earlier when its own work needs the time, so
+ * rates that are not multiples of 60 are less even. An intermediate frame is left out only when what is late already,
+ * plus its usual cost, plus the game's own usual work, would make the next step more than an eighth of a step late
+ * (the 75th percentile of the last 32, so one hitch does not count), and never the only frame of a step's time. It is
+ * shown late rather than dropped, and never closer to the frame before than 3/4 of the spacing.
  *
  * Render thread (INI RenderThread). dgVoodoo2 does the work of every Glide call on the thread that makes it, the
  * game's only thread. With RenderThread = 2 the renderer's Glide function pointers (the mod's own calls go through
  * them too) lead to proxies that write each call, with a copy of what it points to (vertices, texture information and
- * texels), into a ring; a second thread makes the calls in the same order. Buffer swaps are queued like the rest, so
- * the pacing above is kept; the game's thread waits only while more than one frame is queued, while the ring is full,
+ * texels), into a ring; a second thread makes the calls in the same order. Buffer swaps are queued like the rest (with
+ * their display time, see Pacing); the game's thread waits only while more than one frame is queued (two when the
+ * swaps carry times), while the ring is full,
  * or for a call that answers (the Glide state, the screen copy), and it lets sent window messages through meanwhile.
  * grSstWinOpen, grSstWinClose and grSstControl stay on the game's thread (the window is its), after the queue is
  * empty. Before the renderer shuts Glide down, and before the process ends, the queue is emptied too. 1 makes each
- * call at once from the same record (to check the copies), 0 leaves the renderer's pointers as they are. */
+ * call at once from the same record (to check the copies), 0 leaves the renderer's pointers as they are.
+ *
+ * Field of view (INI FieldOfView, degrees across, 60 to 170; auto = the view Hor+ gives the screen: 90 at 4:3, 106 at
+ * 16:9, 139 at 32:9). Below it the drawn 3D is zoomed in around the screen centre. Above it the projection distance
+ * itself is shortened, for x and y alike, so the game's screen, clamps and screen tests stay as they are; only while
+ * the race's scene is built and its 3D lists are walked. The culling follows: the camera struct's half width, half
+ * height and radius, and the four corners FUN_0040DD50 bounds its walk of the map with. The game makes those corners
+ * by turning one vector of the length to a corner, which falls short of the wanted depth by more the wider the view
+ * (under a third of it at 170 degrees): when the view is widened the mod writes the true corners, at the depth the
+ * screen's own view reaches. They are kept in 1/16 units instead of 1/4 (int16). The sky is a screen-space backdrop
+ * and stays; the 2D lists are not touched. Widening needs the steady camera's hooks.
+ *
+ * Pause menu. The game's pause menu (FUN_00460768; the highlighted item in 0x4A23DC, 1 to 6, 0 closed; drawn by
+ * FUN_00460258) gets BUGGYTWEAKS (7), shown before the game's QUIT, and in a race or level an item 8 after it, with
+ * the game's own words for the hub world's QUIT (string 10), which quits to the desktop. In the hub the
+ * game's QUIT already does that, and in a level it goes back to the hub. The game's numbers stay (6 quit), QUIT is
+ * drawn one line lower, the panel is one or two lines taller, and after the game's own up and down the mod corrects
+ * the steps whose order changed (language, BUGGYTWEAKS, quit, item 8 and the wrap round). Nothing happens on Enter for items 7 and 8 in the game's code. Enter on item 8 ends the process at
+ * once (see Quitting). Enter on item 7 opens the mod's page, drawn and driven by the mod with the same text, panel,
+ * sounds and inputs, in the game's language; the game's menu code does not run meanwhile. The page holds the options
+ * that can change while the game runs; INTERPOLATION is dimmed and does nothing unless FPS is 60.
+ *
+ * INI and menu. A change in the menu is written to the INI at once (only the value on the key's line: comments and
+ * layout stay). The INI's time stamp is looked at once a second (in the limiter, before its wait), and a changed file
+ * is read again: LogicRate, NativeFPS, FrameRate, SteadyCamera, SteadyCars, DepthBuffer, DepthSkip, SortByTexture and
+ * FieldOfView take effect at once, the other keys at the next start. So that they can be switched, the camera, car,
+ * interpolation and depth hooks are installed even while their option is off. */
 #include <windows.h>
 #include <tlhelp32.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <math.h>
 #include <x86intrin.h>
 #include <emmintrin.h>
 
-#define VERSION "0.12.0"
+#define VERSION "0.14.1"
 
 #define LIMIT_WAIT    0x0040478Bu   /* mov edi,[GetTickCount] ... the wait and the step count */
 #define LIMIT_AFTER   0x004047C0u   /* cmp eax,0x14: the game clamps and runs eax logic steps from here */
@@ -263,6 +311,61 @@ static void TLog(const char *fmt, ...)
     g_tlog[g_tlen++] = '\n';
     if (!g_tbuffered)
         TFlush();
+}
+
+/* TEMP crash report: the first access violations (first chance), with the module, registers, field of view and the
+ * stack's return addresses into bug.exe, r_3dfx2.dll and the mod. */
+static int g_fov;
+static unsigned int g_rt_head, g_rt_tail;
+static int g_rt_sleeping, g_rt_waiting;
+static DWORD g_rt_owner;
+static const char *ModName(DWORD a, DWORD *base)
+{
+    static char n[MAX_PATH];
+    HMODULE m = 0;
+    *base = 0;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            (LPCSTR)(UINT_PTR)a, &m) || !m)
+        return "?";
+    *base = (DWORD)(UINT_PTR)m;
+    GetModuleFileNameA(m, n, sizeof n);
+    return strrchr(n, '\\') ? strrchr(n, '\\') + 1 : n;
+}
+
+static LONG CALLBACK CrashReport(EXCEPTION_POINTERS *e)
+{
+    static volatile LONG count;
+    CONTEXT *c = e->ContextRecord;
+    DWORD base, *sp, i, n = 0;
+    const char *mod;
+    if (e->ExceptionRecord->ExceptionCode == 0x406D1388u || InterlockedIncrement(&count) > 6)
+        return EXCEPTION_CONTINUE_SEARCH;
+    Log("TEMP exception %#lx at %#lx, flags %#lx, %lu parameters", (unsigned long)e->ExceptionRecord->ExceptionCode,
+        (unsigned long)(UINT_PTR)e->ExceptionRecord->ExceptionAddress, (unsigned long)e->ExceptionRecord->ExceptionFlags,
+        (unsigned long)e->ExceptionRecord->NumberParameters);
+    mod = ModName(c->Eip, &base);
+    TFlush();
+    Log("TEMP crash: access violation (%s %#lx) at %#lx = %s+%#lx, thread %lu, field of view %d (0 = auto)",
+        e->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading",
+        (unsigned long)e->ExceptionRecord->ExceptionInformation[1], (unsigned long)c->Eip, mod,
+        (unsigned long)(c->Eip - base), GetCurrentThreadId(), g_fov);
+    Log("  ring: head %u tail %u (%u queued), render thread waiting %d sleeping %d, owner thread %lu",
+        g_rt_head, g_rt_tail, g_rt_head - g_rt_tail, g_rt_waiting, g_rt_sleeping, g_rt_owner);
+    Log("  eax %08lx ebx %08lx ecx %08lx edx %08lx esi %08lx edi %08lx ebp %08lx esp %08lx",
+        c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, c->Esp);
+    sp = (DWORD *)(UINT_PTR)c->Esp;
+    for (i = 0; i < 1024 && n < 40; i++) {
+        DWORD v;
+        if (IsBadReadPtr(sp + i, 4)) break;
+        v = sp[i];
+        if (i < 12 || (v >= 0x401000 && v < 0x4A0000) || ((mod = ModName(v, &base)) && base && v - base >= 0x1000 &&
+                v - base < 0x400000)) {
+            mod = ModName(v, &base);
+            Log("  [esp+%#lx] %08lx %s+%#lx", (unsigned long)(i * 4), (unsigned long)v, mod, (unsigned long)(v - base));
+            n++;
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 /* TEMP profiler (INI Profile = 1): the time the mod's work takes in each frame, in processor time stamps (read in a
@@ -339,6 +442,8 @@ static const char *const g_phname[PH_N] = {"other", "limiter", "decide", "wait",
                                           "tail", "state-swap", "present"};
 static volatile int g_phase;         /* what the main thread is doing (PH_*) */
 static volatile int g_in_between;    /* and whether it is for an intermediate frame */
+static int g_hide_draw;              /* the step being run is not shown: its own lists are not drawn (FrameWait) */
+static int g_hide_flip;              /* and the game's flip that follows this limiter call shows nothing */
 static inline int Phase(int p) { int old = g_phase; g_phase = p; return old; }
 
 typedef struct { unsigned int eip, ret[SPIKE_FRAMES]; unsigned char phase, n; } Sample;
@@ -887,12 +992,15 @@ enum { RT_PLAIN(RT_ENUM) RT_OTHER(RT_ENUM) RT_N };
 static const struct { unsigned int at; const char *name; } g_rt_slot[RT_N] = { RT_PLAIN(RT_SLOT) RT_OTHER(RT_SLOT) };
 
 static int g_rt_mode;                      /* INI RenderThread */
+static int g_rt_paces;                     /* the render thread holds each swap until its display time */
+static LONGLONG g_swap_due;                /* display time of the next swap (performance counter), 0: at once */
+static LONGLONG g_paced;                   /* the game thread's waits in swaps that were pacing, not work */
 static void *g_rt_real[RT_N];              /* glide2x.dll's functions */
 static unsigned char *g_rt_ring, *g_rt_r3;
-static unsigned int g_rt_head, g_rt_tail;  /* bytes written and replayed, modulo 2^32 */
-static int g_rt_sleeping, g_rt_waiting, g_rt_quit;
+/* g_rt_head, g_rt_tail (above): bytes written and replayed, modulo 2^32 */
+static int g_rt_quit;
 static HANDLE g_rt_thread, g_rt_wake, g_rt_done;
-static DWORD g_rt_owner;                   /* the game's thread, the only one that records */
+/* g_rt_owner (above): the game's thread, the only one that records */
 static int g_rt_inside;                    /* check mode: a record is being made into its call */
 static unsigned int g_rt_sent, g_rt_shown;     /* swaps recorded and made */
 static unsigned short g_rt_cw;
@@ -919,11 +1027,34 @@ static unsigned int __attribute__((force_align_arg_pointer)) RtInvoke(void *fn, 
     return 0;
 }
 
+/* The data of a record: after its arguments. */
+static inline unsigned char *RtData(RtCmd *c) { return (unsigned char *)(c->arg + c->nargs); }
+
+static unsigned long long g_rt_held;      /* the render thread's waits for display times: not work (profiler) */
+
+/* The render thread waits for a swap's display time. One more than 50 ms away is not waited for. */
+static void RtHold(LONGLONG due)
+{
+    LARGE_INTEGER now;
+    unsigned long long began = __rdtsc();
+    QueryPerformanceCounter(&now);
+    if (due - now.QuadPart > g_freq.QuadPart / 20)
+        return;
+    while (now.QuadPart < due) {
+        if (due - now.QuadPart > g_freq.QuadPart / 500)   /* more than 2 ms to go: give the CPU away */
+            Sleep(1);
+        else
+            _mm_pause();
+        QueryPerformanceCounter(&now);
+    }
+    g_rt_held += __rdtsc() - began;
+}
+
 /* The record at the tail, and the tail past it. */
 static void RtStep(void)
 {
     unsigned int tail = g_rt_tail;
-    const RtCmd *c = (const RtCmd *)(g_rt_ring + tail % RT_RING);
+    RtCmd *c = (RtCmd *)(g_rt_ring + tail % RT_RING);
     unsigned int size = c->size;
     if (c->kind == RTK_CALL) {
         unsigned int r = RtInvoke(c->fn, c->arg, c->nargs);
@@ -931,8 +1062,13 @@ static void RtStep(void)
             *c->result = r;
     } else if (c->kind == RTK_SWAP) {
         static LONGLONG last;
-        unsigned long long began = __rdtsc();
+        unsigned long long began;
         LARGE_INTEGER now;
+        LONGLONG due;
+        memcpy(&due, RtData(c), sizeof due);
+        if (due)
+            RtHold(due);
+        began = __rdtsc();
         while ((int)RtInvoke(g_rt_real[RT_PENDING], NULL, 0) > 0)       /* as the renderer's Flip does */
             _mm_pause();
         RtInvoke(c->fn, c->arg, c->nargs);
@@ -979,7 +1115,8 @@ static DWORD WINAPI __attribute__((force_align_arg_pointer)) RtThread(void *unus
             if (g_rt_shown != shown)
                 break;                                     /* so that the time is added up every frame */
         }
-        g_rt_run += (unsigned int)((__rdtsc() - began) >> 4);
+        g_rt_run += (unsigned int)((__rdtsc() - began - g_rt_held) >> 4);
+        g_rt_held = 0;
     }
 }
 
@@ -1164,13 +1301,20 @@ RT_PROXY void Rt_SWAP(U interval)
     unsigned int turns = 0, depth, frames;
     DWORD since = 0;
     RtCmd *c;
+    static LONGLONG dues[8];
+    LONGLONG due = g_rt_paces ? g_swap_due : 0, held;
+    LARGE_INTEGER start, end;
+    unsigned int ahead = due ? 2 : 1;
+    g_swap_due = 0;
     if (RtForeign()) {
         RtInvoke(g_rt_real[RT_SWAP], &interval, 1);
         return;
     }
-    c = RtBegin(g_rt_real[RT_SWAP], RTK_SWAP, 1, 0);
+    c = RtBegin(g_rt_real[RT_SWAP], RTK_SWAP, 1, sizeof due);
     c->arg[0] = interval;
+    memcpy(RtData(c), &due, sizeof due);
     g_rt_sent++;
+    dues[g_rt_sent & 7] = due;
     if (g_profile) {
         depth = g_rt_head + c->size - __atomic_load_n(&g_rt_tail, __ATOMIC_ACQUIRE);
         frames = g_rt_sent - __atomic_load_n(&g_rt_shown, __ATOMIC_ACQUIRE);
@@ -1178,18 +1322,23 @@ RT_PROXY void Rt_SWAP(U interval)
         if (frames > g_pv[V_QFRAMES]) g_pv[V_QFRAMES] = frames;
     }
     RtCommit(c);
-    /* back-pressure: at most one swap queued behind the frame now being recorded */
-    if (g_rt_sent - __atomic_load_n(&g_rt_shown, __ATOMIC_ACQUIRE) <= 1)
+    /* back-pressure: at most one swap queued behind the frame now being recorded, two with display times (the
+     * game's thread then has a whole frame spacing more for its own work) */
+    if (g_rt_sent - __atomic_load_n(&g_rt_shown, __ATOMIC_ACQUIRE) <= ahead)
         return;
     PCount(C_QPACE);
     began = PStart();
-    while (g_rt_sent - __atomic_load_n(&g_rt_shown, __ATOMIC_ACQUIRE) > 1)
+    QueryPerformanceCounter(&start);
+    while (g_rt_sent - __atomic_load_n(&g_rt_shown, __ATOMIC_ACQUIRE) > ahead)
         RtWait(&turns, &since);
+    QueryPerformanceCounter(&end);
+    held = dues[(g_rt_sent - ahead) & 7] - start.QuadPart;  /* the part until that swap's time is not work */
+    if (held > end.QuadPart - start.QuadPart)
+        held = end.QuadPart - start.QuadPart;
+    if (held > 0)
+        g_paced += held;
     PEnd(P_QPACE, began);
 }
-
-/* The data of a record: after its arguments. */
-static inline unsigned char *RtData(RtCmd *c) { return (unsigned char *)(c->arg + c->nargs); }
 
 /* Vertices are copied when the call is made: the mod rewrites their depth afterwards. */
 static void RtVertices(int id, const unsigned char *const *v, unsigned int n)
@@ -1429,6 +1578,7 @@ static void RtInstall(void)
         *slot = g_rt_proxy[i];
         VirtualProtect(slot, 4, old, &old);
     }
+    g_rt_paces = g_rt_mode == 2;
     Log("Render thread: %d Glide functions %s", RT_N,
         g_rt_mode == 2 ? "recorded and made on a second thread" : "recorded and made at once (check mode)");
 }
@@ -1581,17 +1731,21 @@ static void WaitUntil(LONGLONG due)
     g_phase = phase;
 }
 
+static void IniPoll(void);          /* reads the INI again when the file has changed (see Pause menu) */
+
 /* Wait until at least one logic step is due; return how many are (the game runs them, then draws one frame). */
 unsigned int __cdecl __attribute__((force_align_arg_pointer)) Timing(void)
 {
     static LONGLONG last;
     LARGE_INTEGER now;
-    LONGLONG step = g_freq.QuadPart / g_rate;
+    LONGLONG step;
     unsigned int steps;
     DWORD tick;
     static DWORD flushed;
     LONGLONG entered;
 
+    IniPoll();                       /* before the wait, which absorbs it */
+    step = g_freq.QuadPart / g_rate;
     QueryPerformanceCounter(&now);
     entered = now.QuadPart;
     g_tbuffered = 1;
@@ -1739,10 +1893,165 @@ static int PatchExit(void)
 static int g_hx = 160;              /* H for the screen x: H / k */
 static float g_k = 1.0f;
 
-static float ScreenShape(void)      /* desktop width/height over 4:3 */
+/* ASPECT-BEGIN: no Windows calls up to ASPECT-END. */
+
+/* The value of "key" in [section] of an INI text, without surrounding spaces and quotes, in lower case; 0 if the key
+ * is not there. Lines starting with ';' are comments. */
+static int ConfValue(const char *text, const char *section, const char *key, char *out, int size)
 {
+    size_t slen = strlen(section), klen = strlen(key);
+    int inside = 0;
+    while (*text) {
+        const char *end = strchr(text, '\n'), *stop, *p = text;
+        if (!end) end = text + strlen(text);
+        for (stop = end; stop > text && (stop[-1] == '\r' || stop[-1] == ' ' || stop[-1] == '\t'); stop--)
+            ;
+        while (p < stop && (*p == ' ' || *p == '\t'))
+            p++;
+        if (p < stop && *p == '[')
+            inside = (size_t)(stop - p) >= slen + 2 && !_strnicmp(p + 1, section, slen) && p[slen + 1] == ']';
+        else if (inside && (size_t)(stop - p) > klen && !_strnicmp(p, key, klen)) {
+            p += klen;
+            while (p < stop && (*p == ' ' || *p == '\t'))
+                p++;
+            if (p < stop && *p == '=') {
+                int n = 0;
+                for (p++; p < stop && (*p == ' ' || *p == '\t' || *p == '"'); p++)
+                    ;
+                while (stop > p && stop[-1] == '"')
+                    stop--;
+                for (; p < stop && n < size - 1; p++)
+                    out[n++] = (char)tolower((unsigned char)*p);
+                out[n] = 0;
+                return 1;
+            }
+        }
+        text = *end ? end + 1 : end;
+    }
+    return 0;
+}
+
+/* The fixed size of a [Glide] Resolution value ("1920x1080", "1920x1080@60", "h:1920, v:1080, refrate:60"). */
+static int ConfSize(const char *value, int *w, int *h)
+{
+    const char *ph = strstr(value, "h:"), *pv = strstr(value, "v:");
+    char *end;
+    if (ph && pv) {
+        *w = (int)strtol(ph + 2, NULL, 10);
+        *h = (int)strtol(pv + 2, NULL, 10);
+    } else {
+        *w = (int)strtol(value, &end, 10);
+        if (end == value || *end != 'x')
+            return 0;
+        *h = (int)strtol(end + 1, NULL, 10);
+    }
+    return *w > 0 && *h > 0;
+}
+
+/* Width / height of the picture dgVoodoo presents with these settings on a desktop of shape "desktop"; "why" gets
+ * the setting that decided it. */
+static double ConfShape(const char *conf, double desktop, char *why, int size)
+{
+    char mode[64] = "unspecified", res[128] = "unforced", full[16] = "true", window[128] = "";
+    int w, h;
+    ConfValue(conf, "General", "ScalingMode", mode, sizeof mode);
+    ConfValue(conf, "General", "FullScreenMode", full, sizeof full);
+    ConfValue(conf, "GeneralExt", "WindowedAttributes", window, sizeof window);
+    ConfValue(conf, "Glide", "Resolution", res, sizeof res);
+    /* The scaling applies to a full screen (or a window of the screen's size). */
+    if (strcmp(full, "false") || strstr(window, "fullscreensize")) {
+        if (!strcmp(mode, "stretched")) {
+            snprintf(why, size, "ScalingMode stretched: the desktop's shape");
+            return desktop;
+        }
+        if (!strncmp(mode, "stretched_4_3", 13)) {
+            snprintf(why, size, "ScalingMode %s: 4:3", mode);
+            return 4.0 / 3.0;
+        }
+    }
+    if (ConfSize(res, &w, &h)) {
+        snprintf(why, size, "Resolution %dx%d", w, h);
+        return (double)w / h;
+    }
+    /* "max..." and "desktop..." take the screen's size, unless scaled by whole factors of the game's size (isf). */
+    if ((!strncmp(res, "max", 3) || !strncmp(res, "desktop", 7)) && !strstr(res, "isf")) {
+        snprintf(why, size, "Resolution %s: the desktop's shape", res);
+        return desktop;
+    }
+    snprintf(why, size, "Resolution %s: the game's own 4:3", res);
+    return 4.0 / 3.0;
+}
+
+/* INI Aspect: "w:h" or a number. 1 and the shape, or 0 if it is neither (or out of 1 to 8). */
+static int AspectValue(const char *value, double *shape)
+{
+    char *end;
+    double w = strtod(value, &end), h = 1.0;
+    if (end == value)
+        return 0;
+    while (*end == ' ' || *end == '\t') end++;
+    if (*end == ':') {
+        const char *second = end + 1;
+        h = strtod(second, &end);
+        if (end == second)
+            return 0;
+        while (*end == ' ' || *end == '\t') end++;
+    }
+    if (*end && *end != ';')
+        return 0;
+    if (!(h > 0.0) || !(w / h >= 1.0 && w / h <= 8.0))
+        return 0;
+    *shape = w / h;
+    return 1;
+}
+
+/* ASPECT-END */
+
+static int Renderer3dfx(void);
+
+/* dgVoodoo.conf next to the INI (the game's folder), or 0. */
+static int ReadConf(char *text, int size)
+{
+    char path[MAX_PATH], *s;
+    FILE *f;
+    int n;
+    strcpy(path, g_ini);
+    s = strrchr(path, '\\');
+    if (!s || (size_t)(s - path) + sizeof "\\dgVoodoo.conf" > sizeof path) return 0;
+    strcpy(s + 1, "dgVoodoo.conf");
+    f = fopen(path, "rb");
+    if (!f) return 0;
+    n = (int)fread(text, 1, size - 1, f);
+    fclose(f);
+    text[n] = 0;
+    return 1;
+}
+
+/* The shape of the presented picture over 4:3. */
+static float ScreenShape(void)
+{
+    static char conf[65536];
     int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
-    return w > 0 && h > 0 ? ((float)w / (float)h) / (4.0f / 3.0f) : 1.0f;
+    double desktop = w > 0 && h > 0 ? (double)w / h : 4.0 / 3.0, shape = desktop;
+    char aspect[32], why[192];
+    GetPrivateProfileStringA("BuggyTweaks", "Aspect", "auto", aspect, sizeof aspect, g_ini);
+    if (AspectValue(aspect, &shape))
+        snprintf(why, sizeof why, "INI Aspect = %s", aspect);
+    else {
+        if (aspect[0] && _strnicmp(aspect, "auto", 4))
+            Log("Aspect = %s not understood (auto, w:h or a number from 1 to 8): auto used", aspect);
+        if (!Renderer3dfx())
+            snprintf(why, sizeof why, "not the 3dfx renderer: the desktop's shape");
+        else if (!ReadConf(conf, sizeof conf))
+            snprintf(why, sizeof why, "no dgVoodoo.conf: the desktop's shape");
+        else {
+            char setting[160];
+            shape = ConfShape(conf, desktop, setting, sizeof setting);
+            snprintf(why, sizeof why, "dgVoodoo.conf, %s", setting);
+        }
+    }
+    Log("Picture shape %.3f (desktop %dx%d): %s", shape, w, h, why);
+    return (float)(shape / (4.0 / 3.0));
 }
 
 static int PatchImm32(unsigned int at, unsigned int expect, unsigned int value)
@@ -3403,7 +3712,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) PostClip(void *in, ClipLis
     if (at >= R3_MAX_POLYS)
         return;
     g_zn[at] = 0;
-    if (g_in3d && g_zk > 0.0 && out->n > 0 && out->n <= BATCH_VERTS) {
+    if (g_depthbuf && g_in3d && g_zk > 0.0 && out->n > 0 && out->n <= BATCH_VERTS) {
         for (i = 0; i < out->n && out->v[i * 8 + 2] > 0; i++) {
             double z = out->v[i * 8 + 2] * g_zk * OOZ_PER_W;
             g_ooz[at][i] = z < 65535.0 ? (float)z : 65535.0f;
@@ -4112,7 +4421,7 @@ static int HookDepth(unsigned char *b)
             return 0;
     if (!PatchCall(line, (const void *)DepthLine, 6) || !PatchCall(poly, (const void *)DepthPolygon, 6))
         return 0;
-    if (g_sort) {
+    {                                /* also with SortByTexture = off: it can be switched on while running */
         /* mov ebx, batch; mov esi, blend modes; mov ebp, [esi + textures] */
         static const unsigned char movs[] = {0xBB, 0xBE, 0x8B, 0xAE};
         if (b[0x502D] != movs[0] || *(unsigned int *)(b + 0x502E) != base + R3_BATCH + 4 || b[0x5032] != movs[1] ||
@@ -4213,9 +4522,9 @@ static int HookRenderer(unsigned char *b)
         return 0;
     }
     Log("Perspective correction: 8 calls hooked in r_3dfx2.dll");
-    if (g_depthbuf)
-        Log(HookDepth(b) ? "Depth buffer: 22 places hooked in r_3dfx2.dll"
-                         : "Depth buffer: r_3dfx2.dll not as expected, painter's order as before");
+    /* also with DepthBuffer = off (no polygon gets a depth then), so that it can be switched on while running */
+    Log(HookDepth(b) ? "Depth buffer: 22 places hooked in r_3dfx2.dll"
+                     : "Depth buffer: r_3dfx2.dll not as expected, painter's order as before");
     return 1;
 }
 
@@ -4269,11 +4578,61 @@ static void LogPerspective(void)
     }
 }
 
-/* Field of view: on a very wide screen Hor+ opens the horizontal view a lot (139 degrees at 32:9), and the edges
- * of the picture are magnified up to 8 times (walls alongside the car smear and seem to bend as they pass). INI
- * MaxFOV caps the horizontal angle by zooming the drawn 3D picture around the screen centre (drawing only: the
- * game still culls and plays as before; the HUD is not zoomed). */
-static double g_zoom = 1.0;
+/* Field of view (see the top). */
+static double g_zoom = 1.0;         /* narrower than the screen's view: the drawn 3D's zoom */
+static double g_widen = 1.0;        /* wider: the tangent of the half angle over that of the screen's view */
+static int g_wide;                  /* the wide screen patch is in, its shape g_k */
+static int g_fov_can_widen;
+static int g_hx_base, g_hy_base;    /* g_hx, g_hy of the screen's view */
+
+/* The tangent of the half angle Hor+ shows: 1 at 4:3 (90 degrees). */
+static double FovOpen(void) { return g_wide ? g_k : 1.0; }
+
+static double FovNatural(void) { return atan(FovOpen()) * 360.0 / 3.14159265358979; }
+
+/* FOVDEF-BEGIN */
+/* The menu's value for the screen's own view: its angle on the nearest step of 5. */
+static int FovDefaultOf(double natural) { return (int)((natural + 2.5) / 5.0) * 5; }
+/* FOVDEF-END */
+
+static void SetFov(int fov, int log)
+{
+    double t, open = FovOpen();
+    int def = FovDefaultOf(FovNatural());
+    if (fov > 0)
+        fov = fov < 60 ? 60 : fov > 170 ? 170 : fov;
+    if (fov <= 0 || fov == def || (!g_fov_can_widen && fov > FovNatural()))
+        fov = 0;
+    g_fov = fov;
+    t = fov ? tan(fov * 3.14159265358979 / 360.0) : open;
+    g_zoom = open > t ? open / t : 1.0;
+    g_widen = t > open ? t / open : 1.0;
+    if (log)
+        Log("Field of view: %.0f degrees horizontally (%s; the screen's own view is %.0f), projection x%.3f, zoom x%.3f",
+            atan(t) * 360.0 / 3.14159265358979, fov ? "INI" : "auto", FovNatural(), 1.0 / g_widen, g_zoom);
+}
+
+/* FieldOfView (auto or degrees), or the older MaxFOV, which only narrowed (170 was no limit). */
+static int ReadFov(void)
+{
+    char v[32];
+    int f;
+    GetPrivateProfileStringA("BuggyTweaks", "FieldOfView", "", v, sizeof v, g_ini);
+    if (v[0])
+        return atoi(v) > 0 ? atoi(v) : 0;      /* "auto" is 0 */
+    f = (int)GetPrivateProfileIntA("BuggyTweaks", "MaxFOV", 0, g_ini);
+    return f > 0 && f < 170 && f < FovNatural() ? f : 0;
+}
+
+/* The projection distances of the widened view (on), or of the screen's own. */
+static void FovProjection(int on)
+{
+    double w = on ? g_widen : 1.0;
+    if (!g_hx_base)
+        return;
+    g_hx = (int)(g_hx_base / w + 0.5);
+    g_hy = (int)(g_hy_base / w + 0.5);
+}
 
 void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
 {
@@ -4283,11 +4642,16 @@ void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
     int *clip[4], old_clip[4];
     int i;
     unsigned long long began = PStart(), part;
-    int phase;
+    int phase, hx = g_hx, hy = g_hy;
+    if (g_hide_draw && !g_in_between) {   /* a step that is not shown */
+        g_phase = PH_LOGIC;
+        return;
+    }
     if (!b) {
         ((void (__cdecl *)(void *))DRAW_OTAG)(ot);
         return;
     }
+    FovProjection(1);                     /* exact cars and near clipping project again */
     scale[0] = (double *)(b + R3_SCALE_X);
     scale[1] = (double *)(b + R3_SCALE_Y);
     ofs[0] = (short *)(b + R3_OFS_X);
@@ -4334,6 +4698,8 @@ void __cdecl __attribute__((force_align_arg_pointer)) DrawOTag3D(void *ot)
     }
     for (i = 0; i < 4; i++)
         *clip[i] = old_clip[i];
+    g_hx = hx;
+    g_hy = hy;
     PEnd(P_DRAW3D, began);
     /* the step's own frame: the game goes on with its 2D list and the logic */
     g_phase = g_in_between ? phase : PH_LOGIC;
@@ -4562,7 +4928,11 @@ static void CamRelease(SteadyCam *s, unsigned char *cam)
 #define BUDGET        0x004B5CB8u       /* primitives a list walk may still draw */
 #define FLIP_PTR      0x00688C34u       /* r_3dfx2's Flip: show the back buffer, clear the next */
 
-static int g_parts = 1;             /* frames shown per step (INI FrameRate / LogicRate), 1: no interpolation */
+/* Frames shown per second (see Frame rate at the top): g_fps is the rate of the display's ticks over the g_rate logic
+ * steps; above g_rate there is interpolation, below it some steps are not shown. */
+static int g_fps = 60;
+static int g_native = 60;           /* INI NativeFPS: 30, 35 or 60 */
+static int g_wanted_fps = 120;      /* INI FrameRate: 60 (off) to 360 */
 int g_replay;                       /* the builders are running for an intermediate frame */
 static unsigned int g_step = 2;     /* race frames built, to know that two poses are consecutive */
 static int g_planned;               /* the state before this step's scene building is saved */
@@ -4607,11 +4977,11 @@ static void Presented(LONGLONG when)
     static LONGLONG last;
     if (!g_profile)
         return;
-    if (last && g_parts > 1 && InRace()) {
+    if (last && g_fps > g_rate && InRace()) {
         double gap = (when - last) * 1000.0 / g_freq.QuadPart;
         if (gap > g_pv[V_GAP])
             g_pv[V_GAP] = gap;
-        if (gap > 1500.0 / (g_parts * g_rate))
+        if (gap > 1500.0 / g_fps)
             PCount(C_LONG);
     }
     last = when;
@@ -4801,15 +5171,112 @@ static void CamInterpolate(unsigned char *cam, int k, int parts)
         *CamMatrix(cam, i) = m[i];
 }
 
+/* Field of view: the culling of both cameras (half width, half height and radius of FUN_0040DD50's view) follows a
+ * widened view, and goes back once after it. */
+#define CAM_HALF_W    0xC4u
+#define CAM_HALF_H    0xC8u
+#define CAM_RADIUS    0xCCu
+
+static void FovCulling(void)
+{
+    static int written;
+    double k = FovOpen(), w = g_widen, hw, hh;
+    int i;
+    if (w <= 1.0 && !written)
+        return;                      /* as PatchWide left it */
+    written = w > 1.0;
+    hw = (int)(160.0 * k * w + 0.5);
+    hh = (int)(120.0 * w + 0.5);
+    for (i = 0; i < 1 + (*(volatile int *)CAM_SPLIT != 0); i++) {
+        unsigned int cam = i ? CAM_FIRST + CAM_NEXT : CAM_FIRST;
+        *(volatile int *)(cam + CAM_HALF_W) = (int)hw;
+        *(volatile int *)(cam + CAM_HALF_H) = (int)hh;
+        *(volatile int *)(cam + CAM_RADIUS) = (int)(sqrt(hw * hw + 120.0 * w * 120.0 * w) + 0.5);
+    }
+}
+
+/* FRUSTUM-BEGIN */
+/* The four corners of a view of half angle tangents th, tv, at the depth the game reaches with a view of tangents k
+ * and 0.75 (its corners' z: far * sqrt(1 + k^2 + 0.5625) / (1.25 * sqrt(1 + k^2))), as x, y, z in 1/16 units. */
+static void FovCornersOf(int far_z, double k, double th, double tv, short corner[4][3])
+{
+    double z = far_z * sqrt(1.0 + k * k + 0.5625) / (1.25 * sqrt(1.0 + k * k)) / 16.0;
+    int i;
+    for (i = 0; i < 4; i++) {
+        corner[i][0] = (short)((i & 1 ? -th : th) * z);
+        corner[i][1] = (short)((i & 2 ? tv : -tv) * z);
+        corner[i][2] = (short)z;
+    }
+}
+/* FRUSTUM-END */
+
+#define FAR_Z         0x00AE13F0u       /* int: the view's far distance */
+#define VIEW_CORNERS  0x00AE1228u       /* FUN_0040DD50: 4 corners, int16 x, y, z and padding, camera space */
+
+/* Called inside FUN_0040DD50 with the corners still in camera space. */
+static void __cdecl __attribute__((force_align_arg_pointer)) FovCorners(void)
+{
+    short corner[4][3];
+    double k = FovOpen();
+    int i;
+    if (g_widen <= 1.0)
+        return;
+    FovCornersOf(*(volatile int *)FAR_Z, k, k * g_widen, 0.75 * g_widen, corner);
+    for (i = 0; i < 4; i++)
+        memcpy((void *)(UINT_PTR)(VIEW_CORNERS + i * 8), corner[i], sizeof corner[i]);
+}
+
+/* The corners' units go from 1/4 to 1/16 (one shift down where they are made, six up where their bounds are used),
+ * and FovCorners is called before the camera turns them. All or nothing. */
+static int PatchFrustum(void)
+{
+    static const struct { unsigned int at; unsigned char len, code[7]; } shift[7] = {
+        {0x40DE79, 3, {0xC1, 0xF8, 2}},                   {0x40ECD3, 7, {0xC1, 0xA5, 0x78, 0xFF, 0xFF, 0xFF, 2}},
+        {0x40ECDA, 4, {0xC1, 0x65, 0x8C, 2}},             {0x40ECDE, 4, {0xC1, 0x65, 0x88, 2}},
+        {0x40ECE2, 4, {0xC1, 0x65, 0x84, 2}},             {0x40ECE6, 7, {0xC1, 0xA5, 0x7C, 0xFF, 0xFF, 0xFF, 2}},
+        {0x40ECED, 4, {0xC1, 0x65, 0x90, 2}}};
+    static const unsigned char at_turn[7] = {0x8B, 0x45, 0x08, 0x66, 0x8B, 0x40, 0x28};
+    unsigned char *stub, *p, code[7] = {0xE8, 0, 0, 0, 0, 0x90, 0x90};
+    DWORD old;
+    int i, rel;
+    for (i = 0; i < 7; i++)
+        if (memcmp((const void *)(UINT_PTR)shift[i].at, shift[i].code, shift[i].len))
+            return 0;
+    if (memcmp((const void *)0x40E6DD, at_turn, sizeof at_turn))
+        return 0;
+    stub = p = VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!stub || !VirtualProtect((void *)0x40DE79, 0x40ECF1 - 0x40DE79, PAGE_EXECUTE_READWRITE, &old))
+        return 0;
+    *p++ = 0x60;                                               /* pushad */
+    *p++ = 0xE8;                                               /* call FovCorners */
+    rel = (int)((UINT_PTR)FovCorners - (UINT_PTR)(p + 4));
+    memcpy(p, &rel, 4); p += 4;
+    *p++ = 0x61;                                               /* popad */
+    memcpy(p, at_turn, sizeof at_turn); p += sizeof at_turn;   /* the replaced instructions */
+    *p = 0xC3;
+    rel = (int)((UINT_PTR)stub - (0x40E6DD + 5));
+    memcpy(code + 1, &rel, 4);
+    memcpy((void *)0x40E6DD, code, sizeof code);
+    for (i = 0; i < 7; i++)
+        *(unsigned char *)(UINT_PTR)(shift[i].at + shift[i].len - 1) = 4;
+    VirtualProtect((void *)0x40DE79, 0x40ECF1 - 0x40DE79, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), (void *)0x40DE79, 0x40ECF1 - 0x40DE79);
+    FlushInstructionCache(GetCurrentProcess(), stub, 64);
+    return 1;
+}
+
 /* In place of the first camera's sky call: from here on the scene is built. */
 void __cdecl __attribute__((force_align_arg_pointer)) SteadySky(unsigned char *cam)
 {
     unsigned long long began;
     PLap(P_GHEAD, &g_mark);
+    FovCulling();
+    FovProjection(1);
     /* the state for this step's intermediate frames, if they are likely to be wanted */
-    /* (a wide margin: FrameWait decides, once it knows how late the step is) */
-    g_planned = g_parts > 1 && InRace() &&
-                RecentHigh(&g_mcost) + RecentHigh(&g_icost) * g_decay < 1.25 * g_freq.QuadPart / g_rate;
+    /* (a wide margin: FrameWait decides, once it knows how late the step is; always when the last step's own frame
+     * was left out, as an intermediate is then all there is to show) */
+    g_planned = g_fps > g_rate && InRace() &&
+                (g_hide_draw || RecentHigh(&g_mcost) + RecentHigh(&g_icost) * g_decay < 1.25 * g_freq.QuadPart / g_rate);
     if (g_planned)
         StateSave();
     began = PStart();
@@ -4820,7 +5287,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadySky(unsigned char *c
         else
             g_cam[1].have = 0;
     }
-    if (g_parts > 1)
+    if (g_fps > g_rate)
         CamRecord((unsigned char *)CAM_FIRST);
     PEnd(P_CAM, began);
     g_phase = PH_SCENE;
@@ -4835,6 +5302,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadyDrawn(void)
     g_phase = PH_TAIL;
     CamRelease(&g_cam[0], (unsigned char *)CAM_FIRST);
     CamRelease(&g_cam[1], (unsigned char *)(CAM_FIRST + CAM_NEXT));
+    FovProjection(0);
     PEnd(P_CAM, began);
     ((void (__cdecl *)(void))DRAWN_NEXT)();
 }
@@ -5055,7 +5523,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadyCar(unsigned char *c
         return;
     }
     if (!g_steadycars) {                 /* only marks the car's polygons */
-        if (g_parts > 1) {
+        if (g_fps > g_rate) {
             n = CarFields(car, at, m);
             CarRecord(car, at, m, n);
         }
@@ -5079,7 +5547,7 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadyCar(unsigned char *c
         *m[i] = s->mdrawn[i];
     if (g_diag)
         CarWheelShape(mnow, s->mdrawn, CAR_SHORTS);    /* TEMP diagnostic */
-    if (g_parts > 1)
+    if (g_fps > g_rate)
         CarRecord(car, at, m, n);
     PEnd(P_CARS, began);
     g_cardraw = 1;
@@ -5102,6 +5570,9 @@ void __cdecl __attribute__((force_align_arg_pointer)) SteadyCar(unsigned char *c
 #define PUT_DRAW_ENV  0x00492D10u       /* cdecl (environment) */
 #define PRESENT_BATCH 0x00406DEDu       /* cdecl (): the renderer draws what the walks queued */
 #define FRAME_WAIT    0x00492C10u       /* cdecl (steps): the limiter */
+#define PUT_DISP_ENV  0x00492D50u       /* cdecl (environment): returns it */
+#define SHOW_CALL     0x0040B6C0u       /* the race frame's PutDispEnv and the walk of its 2D list */
+#define WALK_2D_CALL  0x0040B769u
 
 static int g_narrow2d;              /* the 2D lists are drawn through DrawOTag2D */
 
@@ -5152,6 +5623,7 @@ static void RenderBetween(int k, int parts)
     *(unsigned int *)(spare + CDB_NEXT) = (unsigned int)(UINT_PTR)(spare + CDB_PRIMS);
     ((void (__cdecl *)(void *, unsigned int))CLEAR_OT)(ot + OT_LIST, depth + 2);
     CamInterpolate(cam, k, parts);
+    FovProjection(1);
     ((void (__cdecl *)(void *))SKY_DRAW)(cam);
     PLap(P_ISKY, &lap);
     ((void (__cdecl *)(void *))WORLD_DRAW)(cam);
@@ -5161,6 +5633,7 @@ static void RenderBetween(int k, int parts)
     put_env(env);
     *(volatile int *)BUDGET = 6000;
     DrawOTag3D(ot + OT_LIST + depth * 4 + 4);
+    FovProjection(0);
     PLap(P_IDRAW, &lap);
     g_replay = 0;
     SwitchBank(0);
@@ -5201,16 +5674,67 @@ static int BuffersAsExpected(void)
            *(const unsigned int *)(b + R3_BATCH_N) == 0 && *(void *volatile *)FLIP_PTR;
 }
 
-/* In place of the race frame's call to the limiter. The step's scene and HUD are built, the last step's frame is in
- * the back buffer; after the return the game shows the back buffer and draws the step's frame (see Pacing at the top).
+/* TICKS-BEGIN */
+/* The display's ticks within one logic step, in units of 1 / (fps * rate) s: a step is "fps" units long and the ticks
+ * are "rate" units apart, *first the place of this step's first one (exact, so nothing drifts). Writes their places,
+ * returns how many there are; *first becomes the next step's. */
+static int Ticks(int *first, int fps, int rate, int *place, int max)
+{
+    int n = 0, at;
+    for (at = *first; at < fps && n < max; at += rate)
+        place[n++] = at;
+    *first = at - fps;
+    return n;
+}
+/* TICKS-END */
+
+static void __cdecl NoFlip(void) {}
+
+/* In place of the race frame's PutDispEnv, which shows the back buffer through the renderer's Flip: nothing is shown
+ * (nor cleared) when the back buffer holds no frame. */
+static void *__cdecl __attribute__((force_align_arg_pointer)) ShowFrame(void *env)
+{
+    void (__cdecl **flip)(void) = (void (__cdecl **)(void))FLIP_PTR;
+    void (__cdecl *kept)(void) = *flip;
+    void *result;
+    int hide = g_hide_flip && kept;
+    g_hide_flip = 0;
+    if (hide)
+        *flip = NoFlip;
+    result = ((void *(__cdecl *)(void *))PUT_DISP_ENV)(env);
+    if (hide)
+        *flip = kept;
+    return result;
+}
+
+/* In place of the race frame's walk of its 2D list. */
+static void __cdecl __attribute__((force_align_arg_pointer)) ShownOTag2D(void *ot)
+{
+    if (g_hide_draw)
+        return;
+    if (g_narrow2d)
+        DrawOTag2D(ot);
+    else
+        ((void (__cdecl *)(void *))DRAW_OTAG)(ot);
+}
+
+#define TICKS_MAX     16                /* 360 ticks a second over 30 steps: 12 */
+
+/* In place of the race frame's call to the limiter. The step's scene and HUD are built; the back buffer holds the last
+ * step's frame, unless it was left out. After the return the game shows the back buffer and draws the step's frame
+ * (see Frame rate and Pacing at the top).
  */
 void __cdecl __attribute__((force_align_arg_pointer)) FrameWait(unsigned int arg)
 {
     static int logged = -1, lines;
+    static int first, fps_was, rate_was;     /* the next step's first tick, and the rates it was counted at */
+    static LONGLONG last_due;                /* when the last frame was shown, or is to be */
     LARGE_INTEGER entered, now, after;
     LONGLONG step = g_freq.QuadPart / g_rate;
     double work, icost = 0.0, mcost = 0.0;
     int count = 0, k, state, race;
+    int place[TICKS_MAX], tween[TICKS_MAX], ticks = 0, m = 0;
+    int have = !g_hide_draw, draw = 1, fps = g_fps, between, screen, can;
 
     PLap(P_GTAIL, &g_mark);
     if (g_sampling)
@@ -5220,8 +5744,8 @@ void __cdecl __attribute__((force_align_arg_pointer)) FrameWait(unsigned int arg
     work = g_left ? (double)(entered.QuadPart - g_left) : 0.0;
     if (work > 4.0 * step)               /* back from the menus or a load: no poses carry over */
         g_step += 2;
-    else if (work > 0.0)
-        RecentAdd(&g_mcost, work);
+    else if (work - g_paced > 0.0)
+        RecentAdd(&g_mcost, work - g_paced);
     ((void (__cdecl *)(unsigned int))FRAME_WAIT)(arg);
     g_phase = PH_DECIDE;
 
@@ -5248,12 +5772,32 @@ void __cdecl __attribute__((force_align_arg_pointer)) FrameWait(unsigned int arg
             calls = 0; memset(why, 0, sizeof why);
         }
     }
-    if (g_planned && g_steps == 1 && race && !CamCut() && BuffersAsExpected()) {
+
+    /* which of the display's ticks fall in this step, and whether the next step's own frame is one of them */
+    if (fps != fps_was || g_rate != rate_was) {
+        first = 0;
+        fps_was = fps;
+        rate_was = g_rate;
+    }
+    between = fps > g_rate;
+    screen = *(volatile int *)VIDEO_MODE == 0x69 && !*(volatile int *)NO_DRAW && *(void *volatile *)FLIP_PTR != NULL;
+    can = screen && (!between || (race && !CamCut() && BuffersAsExpected()));
+    if (!can)
+        first = 0;                       /* the step's own frame, and count anew from it */
+    else if (!between || g_planned) {
+        ticks = Ticks(&first, fps, g_rate, place, TICKS_MAX);
+        draw = between ? first == 0 : first < fps;
+    } else
+        first = 0;
+    for (k = 0; between && k < ticks; k++)
+        if (place[k] || !have)           /* the one at the step's start is the last step's own frame */
+            tween[m++] = place[k];
+    if (m && (g_steps == 1 || !have)) {
         double lag = (double)(now.QuadPart - g_due);
         icost = RecentHigh(&g_icost) * g_decay;
         mcost = RecentHigh(&g_mcost);
-        /* as many as leave the next step at most an eighth of a step late */
-        for (count = g_parts - 1; count > 0 && lag + count * icost + mcost > step * 1.125; count--)
+        /* as many as leave the next step at most an eighth of a step late; one if there is nothing else to show */
+        for (count = m; count > !have && lag + count * icost + mcost > step * 1.125; count--)
             ;
         if (g_profile) {
             g_pv[V_LAG] = lag * 1000.0 / g_freq.QuadPart;
@@ -5262,42 +5806,53 @@ void __cdecl __attribute__((force_align_arg_pointer)) FrameWait(unsigned int arg
         }
     }
     g_step_race = race;                  /* sampler: of the step that runs from the limiter to its next call */
-    g_step_skipped = race && g_parts > 1 && !count;
+    g_step_skipped = race && between && m && !count;
+    g_hide_flip = !have && !count;       /* nothing in the back buffer: the picture stays */
+    g_swap_due = between ? g_due : 0;    /* interpolating: the last step's frame is due now */
     if (count) {
         void (__cdecl *const flip)(void) = *(void (__cdecl **)(void))FLIP_PTR;
         unsigned long long began = PStart(), part;
-        LONGLONG end = g_due + step, shown, first;
-        part = PStart();
-        g_phase = PH_FLIP;
-        flip();                          /* the last step's frame, when it would have been shown */
-        g_phase = PH_DECIDE;
-        PEnd(P_IFLIP, part);
+        LONGLONG end = g_due + step, spacing = g_freq.QuadPart / fps, due, soonest, latest;
         QueryPerformanceCounter(&now);
-        first = shown = now.QuadPart;
-        Presented(shown);
+        if (have) {
+            part = PStart();
+            g_phase = PH_FLIP;
+            flip();                      /* the last step's frame, when it would have been shown */
+            g_phase = PH_DECIDE;
+            PEnd(P_IFLIP, part);
+            QueryPerformanceCounter(&now);
+            last_due = now.QuadPart;
+            Presented(last_due);
+        }
         if (g_decay < 0.9)
             g_icost.n = g_icost.at = 0;  /* a try after a long pause: the old costs do not count */
         g_decay = 1.0;
-        for (k = 1; k <= count; k++) {
-            LONGLONG slot, latest, soonest;
+        for (k = 0; k < count; k++) {
+            int at = tween[(2 * k + 1) * m / (2 * count)];     /* all of them, or evenly thinned out */
             QueryPerformanceCounter(&now);
-            RenderBetween(k, count + 1);
+            RenderBetween(at, fps);
             QueryPerformanceCounter(&after);
             RecentAdd(&g_icost, (double)(after.QuadPart - now.QuadPart));
             PCount(C_INTER);
-            /* evenly between the frame shown and the next step's; earlier if the game's work needs the time, but no
-             * closer to the frame before than 3/4 of the spacing */
-            slot = first + (end - first) * k / (count + 1);
-            latest = end - (LONGLONG)(mcost + (count - k) * icost);
-            soonest = shown + step * 3 / (4 * (count + 1));
-            if (slot > latest) slot = latest;
-            if (slot < soonest) slot = soonest;
-            if (after.QuadPart > slot + g_freq.QuadPart / 2000)
+            /* at its tick, never closer to the frame before than 3/4 of the ticks' spacing */
+            due = g_due + step * at / fps;
+            soonest = last_due + spacing * 3 / 4;
+            if (due < soonest)
+                due = soonest;
+            if (!g_rt_paces) {           /* this thread waits: earlier if the game's work needs the time */
+                latest = end - (LONGLONG)(mcost + (count - 1 - k) * icost);
+                if (due > latest) due = latest;
+                if (due < soonest) due = soonest;
+            }
+            if (after.QuadPart > due + g_freq.QuadPart / 2000)
                 PCount(C_LATE);
-            part = PStart();
-            WaitUntil(slot);             /* a late one is shown at once */
-            PEnd(P_WAIT, part);
-            if (k < count) {
+            g_swap_due = due;            /* the render thread shows it then */
+            if (!g_rt_paces) {
+                part = PStart();
+                WaitUntil(due);          /* a late one is shown at once */
+                PEnd(P_WAIT, part);
+            }
+            if (k < count - 1) {
                 part = PStart();
                 g_phase = PH_FLIP;
                 flip();                  /* the game shows the last one */
@@ -5305,23 +5860,28 @@ void __cdecl __attribute__((force_align_arg_pointer)) FrameWait(unsigned int arg
                 PEnd(P_IFLIP, part);
             }
             QueryPerformanceCounter(&now);
-            shown = now.QuadPart;
-            Presented(shown);
-            if (g_profile && k == 1)
-                g_pv[V_SLOT] = (shown - g_due) * 1000.0 / g_freq.QuadPart;
+            last_due = now.QuadPart > due ? now.QuadPart : due;
+            Presented(last_due);
+            if (g_profile && k == 0)
+                g_pv[V_SLOT] = (last_due - g_due) * 1000.0 / g_freq.QuadPart;
         }
         PEnd(P_INTER, began);
     } else {
-        if (race && g_parts > 1) {
+        if (g_step_skipped) {
             g_decay *= 0.99;             /* a slow spell passes: try again */
             PCount(C_SKIP);
         }
-        Presented(now.QuadPart);         /* the game's flip, right after the return */
+        if (have) {
+            last_due = now.QuadPart;     /* the game's flip, right after the return */
+            Presented(last_due);
+        }
     }
+    g_hide_draw = !draw;
     g_step++;
     g_planned = 0;
     QueryPerformanceCounter(&now);
     g_left = now.QuadPart;
+    g_paced = 0;
     g_mark = PStart();
     g_phase = PH_FLIP;                   /* the game's flip follows, then it draws the step's frame */
 }
@@ -5589,7 +6149,8 @@ static void QueueIf(const char *what, unsigned int at, const void *orig, const v
 
 /* The instructions that read the camera struct's screen centre (+0xB8, +0xBC) or H (+0xC0) for something drawn in
  * the 3D lists: each calls a stub that does the same with S times the value. The camera itself keeps the original
- * values (culling and level of detail read them). op: 0x8B mov, 0x03 add, 0x2B sub, 0xAF imul (0F AF). */
+ * values (culling and level of detail read them); H is taken from g_hy, which a widened field of view shortens.
+ * op: 0x8B mov, 0x03 add, 0x2B sub, 0xAF imul (0F AF). */
 static void QueueCameraReads(unsigned char **mem)
 {
     static const struct { unsigned int at; unsigned char op, modrm, field; } site[] = {
@@ -5619,7 +6180,12 @@ static void QueueCameraReads(unsigned char **mem)
         *o++ = site[i].modrm;
         Put32(o, site[i].field);
         len = (int)(o + 4 - orig);
-        if (site[i].op == 0x03 || site[i].op == 0x2B) {
+        if (site[i].field == 0xC0) {                           /* H: g_hy, S times 160 or less (field of view) */
+            if (site[i].op == 0xAF) *p++ = 0x0F;
+            *p++ = site[i].op;
+            *p++ = 0x05 | reg << 3;                            /* mov / imul reg,[g_hy] */
+            Put32(p, (unsigned int)(UINT_PTR)&g_hy); p += 4;
+        } else if (site[i].op == 0x03 || site[i].op == 0x2B) {
             *p++ = 0x50 + base;                                /* push base */
             *p++ = 0x8B; *p++ = 0x80 | base << 3 | base;       /* mov base,[base+field] */
             Put32(p, site[i].field); p += 4;
@@ -5627,7 +6193,7 @@ static void QueueCameraReads(unsigned char **mem)
             *p++ = site[i].op; *p++ = 0xC0 | reg << 3 | base;  /* add/sub reg,base */
             *p++ = 0x58 + base;                                /* pop base */
         } else {
-            memcpy(p, orig, len); p += len;                    /* mov / imul reg,[base+field] */
+            memcpy(p, orig, len); p += len;                    /* mov reg,[base+field] */
             *p++ = 0xC1; *p++ = 0xE0 | reg; *p++ = SUB_BITS;   /* shl reg,3 */
         }
         *p++ = 0xC3;
@@ -5951,7 +6517,7 @@ static int PatchInterpolation(void)
         {0x40A6F1, WORLD_DRAW}, {0x40A722, EFFECTS_DRAW}, {0x409F33, CLEAR_OT}, {0x40B6CE, PUT_DRAW_ENV},
         {0x40B771, PRESENT_BATCH}, {0x47F560, 0x480350},
         {0x492C15, 0x404760}};
-    unsigned int i;
+    unsigned int i, walk2d;
     for (i = 0; i < 9; i++)
         if (!Calls(sound[i].at, sound[i].target))
             return 0;
@@ -5965,12 +6531,17 @@ static int PatchInterpolation(void)
     if (!g_before)
         return 0;
     g_after = g_before + STATE_MAX;
+    walk2d = g_narrow2d ? (unsigned int)(UINT_PTR)DrawOTag2D : DRAW_OTAG;
+    if (!Calls(SHOW_CALL, PUT_DISP_ENV) || !Calls(WALK_2D_CALL, walk2d) ||
+        !HookCall(SHOW_CALL, PUT_DISP_ENV, (const void *)ShowFrame) ||    /* both pass through until FrameWait */
+        !HookCall(WALK_2D_CALL, walk2d, (const void *)ShownOTag2D))
+        return 0;
     for (i = 0; i < 9; i++)
         if (!HookCall(sound[i].at, sound[i].target, (const void *)sound[i].to))
             return 0;                    /* the hooked ones pass through outside intermediate frames */
     for (i = 0; i < 3; i++)
         if (!HookCall(wait[i], FRAME_WAIT, (const void *)FrameWait))
-            return 0;                    /* g_parts stays 1: the hooked ones only wait */
+            return 0;                    /* g_interp_ok stays 0: the hooked ones only wait */
     return 1;
 }
 
@@ -6056,18 +6627,588 @@ static int PatchLimiter(void)
     return 1;
 }
 
+/* Settings that change while the game runs, the pause menu's page and the INI (see Pause menu at the top). */
+static int g_speed_ok, g_camera_ok, g_cars_ok, g_interp_ok, g_fov_ok;
+
+/* The value of "key" in [BuggyTweaks] replaced in the INI text "in" (n bytes), everything else byte for byte; a
+ * missing key is added after the section's last line. Returns the new length, -1 if it does not fit. */
+static int IniEdit(const char *in, int n, const char *key, const char *value, char *out, int cap)
+{
+    const char *const section = "[BuggyTweaks]";
+    int at = n >= 3 && !memcmp(in, "\xEF\xBB\xBF", 3) ? 3 : 0;
+    int inside = 0, found = 0, after = -1, klen = (int)strlen(key), vlen = (int)strlen(value), from = 0, to = 0, len;
+    const char *nl = memchr(in, '\n', n);
+    const char *eol = !nl || (nl > in && nl[-1] == '\r') ? "\r\n" : "\n";
+    while (at < n && !found) {
+        const char *end = memchr(in + at, '\n', n - at);
+        int next = end ? (int)(end - in) + 1 : n, stop = end ? (int)(end - in) : n, i = at;
+        if (stop > at && in[stop - 1] == '\r')
+            stop--;
+        while (i < stop && (in[i] == ' ' || in[i] == '\t'))
+            i++;
+        if (i < stop && in[i] == '[') {
+            inside = stop - i >= (int)strlen(section) && !_strnicmp(in + i, section, strlen(section));
+            if (inside)
+                after = next;
+        } else if (inside && i < stop && in[i] != ';') {
+            after = next;
+            if (stop - i > klen && !_strnicmp(in + i, key, klen)) {
+                int j = i + klen;
+                while (j < stop && (in[j] == ' ' || in[j] == '\t'))
+                    j++;
+                if (j < stop && in[j] == '=') {
+                    j++;
+                    while (j < stop && (in[j] == ' ' || in[j] == '\t'))
+                        j++;
+                    from = j;
+                    to = stop;
+                    found = 1;
+                }
+            }
+        }
+        at = next;
+    }
+    if (found) {
+        int space = from == to && from > 0 && in[from - 1] == '=';     /* "Key =" with nothing after it */
+        len = from + space + vlen + (n - to);
+        if (len > cap)
+            return -1;
+        memcpy(out, in, from);
+        if (space)
+            out[from] = ' ';
+        memcpy(out + from + space, value, vlen);
+        memcpy(out + from + space + vlen, in + to, n - to);
+        return len;
+    }
+    {
+        char line[128];
+        int pos = after < 0 ? n : after;
+        int broken = pos > 0 && in[pos - 1] != '\n';
+        int l = snprintf(line, sizeof line, "%s%s%s%s = %s%s", broken ? eol : "", after < 0 ? section : "",
+                         after < 0 ? eol : "", key, value, eol);
+        if (l < 0 || l >= (int)sizeof line || n + l > cap)
+            return -1;
+        memcpy(out, in, pos);
+        memcpy(out + pos, line, l);
+        memcpy(out + pos + l, in + pos, n - pos);
+        return n + l;
+    }
+}
+
+#define INI_MAX       65536
+
+static void IniSet(const char *key, const char *value)
+{
+    static char in[INI_MAX], out[INI_MAX + 256];
+    char tmp[MAX_PATH + 8];
+    FILE *f = fopen(g_ini, "rb");
+    int n = 0, len, ok;
+    if (f) {
+        n = (int)fread(in, 1, sizeof in, f);
+        fclose(f);
+    }
+    /* too long to be edited whole, or UTF-16: left alone */
+    if (n >= INI_MAX || (n >= 2 && (unsigned char)in[0] == 0xFF && (unsigned char)in[1] == 0xFE)) {
+        Log("INI: not written (%s = %s): too long or not an 8-bit text file", key, value);
+        return;
+    }
+    len = IniEdit(in, n, key, value, out, sizeof out);
+    snprintf(tmp, sizeof tmp, "%s.tmp", g_ini);
+    f = len < 0 ? NULL : fopen(tmp, "wb");
+    ok = f && fwrite(out, 1, len, f) == (size_t)len;
+    if (f && fclose(f))
+        ok = 0;
+    if (ok && MoveFileExA(tmp, g_ini, MOVEFILE_REPLACE_EXISTING))
+        Log("INI: %s = %s (pause menu)", key, value);
+    else {
+        DeleteFileA(tmp);
+        Log("INI: %s = %s could not be written", key, value);
+    }
+}
+
+static void IniSetInt(const char *key, int value)
+{
+    char v[16];
+    snprintf(v, sizeof v, "%d", value);
+    IniSet(key, v);
+}
+
+/* 1 if the INI file is not the one last seen (time or size), which it then is. */
+static int IniChanged(void)
+{
+    static WIN32_FILE_ATTRIBUTE_DATA seen;
+    WIN32_FILE_ATTRIBUTE_DATA now;
+    if (!GetFileAttributesExA(g_ini, GetFileExInfoStandard, &now) ||
+        (!CompareFileTime(&now.ftLastWriteTime, &seen.ftLastWriteTime) && now.nFileSizeLow == seen.nFileSizeLow))
+        return 0;
+    seen = now;
+    return 1;
+}
+
+/* The display's rate from the two settings: interpolation only with 60 native frames; without the frame hooks, one
+ * frame per step. */
+static void SetRates(void)
+{
+    int fps = g_rate;
+    if (g_interp_ok && g_native == 60 && g_wanted_fps > 60 && g_wanted_fps > g_rate)
+        fps = g_wanted_fps;
+    else if (g_interp_ok && g_native < g_rate)
+        fps = g_native;
+    if (fps == g_fps)
+        return;
+    g_fps = fps;
+    g_icost.n = g_icost.at = 0;      /* costs of other spacings: measured anew */
+    g_decay = 1.0;
+}
+
+/* INI NativeFPS (30, 35 or 60; others go to the nearest) and FrameRate (off or native = 60, or 75 to 360). */
+static void ReadRates(void)
+{
+    char v[16];
+    int fps = (int)GetPrivateProfileIntA("BuggyTweaks", "NativeFPS", 60, g_ini);
+    g_native = fps < 33 ? 30 : fps < 48 ? 35 : 60;
+    GetPrivateProfileStringA("BuggyTweaks", "FrameRate", "120", v, sizeof v, g_ini);
+    fps = !_strnicmp(v, "off", 3) || !_strnicmp(v, "native", 6) ? 60 : atoi(v);
+    g_wanted_fps = fps < 60 ? 60 : fps > 360 ? 360 : fps;
+    SetRates();
+}
+
+static void SetSteadyCamera(int on)
+{
+    int i;
+    on = on && g_camera_ok;
+    if (on && !g_steadycam)          /* the poses from before it was off are of another place */
+        for (i = 0; i < 2; i++)
+            g_cam[i].have = 0;
+    g_steadycam = on;
+}
+
+static void SetSteadyCars(int on)
+{
+    int i;
+    on = on && g_cars_ok;
+    if (on && !g_steadycars)
+        for (i = 0; i < CAR_SLOTS; i++)
+            g_car[i].have = 0;
+    g_steadycars = on;
+}
+
+/* The INI's values that can change while running; on the game's thread, between frames. */
+static void ApplyIni(void)
+{
+    int rate = g_rate;
+    if (g_speed_ok)
+        ReadIni();
+    if (rate != g_rate)
+        g_icost.n = g_icost.at = g_mcost.n = g_mcost.at = 0;
+    ReadRates();
+    SetSteadyCamera(Wanted("SteadyCamera"));
+    SetSteadyCars(Wanted("SteadyCars"));
+    g_depthbuf = g_persp && Wanted("DepthBuffer");
+    g_zskip = Wanted("DepthSkip");
+    g_sort = Wanted("SortByTexture");
+    if (g_fov_ok)
+        SetFov(ReadFov(), 0);
+}
+
+static void IniPoll(void)
+{
+    static DWORD last;
+    DWORD now = GetTickCount();
+    if (now - last < 1000)
+        return;
+    last = now;
+    if (!IniChanged())
+        return;
+    ApplyIni();
+    Log("INI read again: LogicRate %d, native %d, %d frames per second, steady camera %d, steady cars %d, "
+        "depth buffer %d, sort %d, field of view %d (0 = auto)", g_rate, g_native, g_fps, g_steadycam, g_steadycars, g_depthbuf, g_sort, g_fov);
+}
+
+#define MENU_ITEM     0x004A23DCu   /* int: highlighted item of the pause menu, 1 to 6, 0 closed; 7: the mod's */
+#define MENU_SLIDER   0x0089C2DCu   /* int: the volume slider is open */
+#define MENU_CONFIRM  0x0089C2E0u   /* int: the quit question is open */
+#define MENU_PULSE    0x004A240Cu   /* int: frame count of the menu's pulsing highlight */
+#define LANGUAGE      0x004A2414u   /* int: En, Fr, De, Es, It, Pt */
+#define KEY_UP        0x004A0258u   /* int: held now; the same of the frame before at +0x18 */
+#define KEY_DOWN      0x004A025Cu
+#define KEY_LEFT      0x004A0260u
+#define KEY_RIGHT     0x004A0264u
+#define KEY_ENTER     0x004A0268u
+#define KEY_PAUSE     0x004A026Cu
+#define KEY_BEFORE    0x18u
+#define MENU_FRAME    0x00460768u   /* cdecl (split screen): the pause menu's frame */
+#define MENU_TEXT     0x0045DC72u   /* cdecl, see Text */
+#define MENU_PANEL    0x0045F638u   /* cdecl (x, y, width, height, r, g, b) */
+#define MENU_SOUND    0x0045C4A5u   /* cdecl (bank, sound, pitch, left, right, loop) */
+#define MENU_SINE     0x00493F30u   /* cdecl (angle, 4096 a turn): 4096 = 1 */
+#define SPARKS_MOVE   0x0045DF31u   /* cdecl (): the menu's particles */
+#define SPARKS_DRAW   0x0045E1C0u
+#define SOUND_SELECT  0x2B
+#define SOUND_MOVE    0x2C
+#define MENU_WORD     0x0045DDD2u   /* cdecl (font, x, y, string number, ...): draws a line of the pause menu */
+
+enum { O_FPS, O_INTERP, O_CAMERA, O_CARS, O_DEPTH, O_SORT, O_FOV, O_BACK, O_N };
+static int g_page, g_row;           /* the mod's page is open, and its highlighted row */
+
+/* The game's font has capitals without accents here (its small letters are its accented glyphs). */
+static const char *const g_label[6][O_N] = {
+    {"FPS", "INTERPOLATION", "STEADY CAMERA", "STEADY CARS", "DEPTH BUFFER", "SORT TEXTURES", "FIELD OF VIEW", "BACK"},
+    {"FPS", "INTERPOLATION", "CAMERA STABLE", "VOITURES STABLES", "TAMPON Z", "TRI DES TEXTURES", "CHAMP DE VISION",
+     "RETOUR"},
+    {"FPS", "INTERPOLATION", "RUHIGE KAMERA", "RUHIGE AUTOS", "TIEFENPUFFER", "TEXTUREN SORT.", "SICHTFELD",
+     "ZURUCK"},
+    {"FPS", "INTERPOLACION", "CAMARA ESTABLE", "COCHES ESTABLES", "BUFFER DE PROF.", "ORDENAR TEXTURAS",
+     "CAMPO DE VISION", "VOLVER"},
+    {"FPS", "INTERPOLAZIONE", "CAMERA STABILE", "AUTO STABILI", "BUFFER DI PROF.", "ORDINA TEXTURE", "CAMPO VISIVO",
+     "INDIETRO"},
+    {"FPS", "INTERPOLACAO", "CAMARA ESTAVEL", "CARROS ESTAVEIS", "BUFFER DE PROF.", "ORDENAR TEXTURAS",
+     "CAMPO DE VISAO", "VOLTAR"}};
+static const char *const g_onoff[6][2] = {{"OFF", "ON"}, {"NON", "OUI"}, {"AUS", "EIN"}, {"NO", "SI"}, {"NO", "SI"},
+                                          {"NAO", "SIM"}};
+
+/* Shown after a value while it is the mod's default (it goes away when changed and comes back with it). */
+static const char *const g_default[6] = {" (DEFAULT)", " (DEFAUT)", " (STANDARD)", " (POR DEFECTO)",
+                                         " (PREDEFINITO)", " (PADRAO)"};
+
+static inline int Word(unsigned int at) { return *(volatile int *)(UINT_PTR)at; }
+static int Pressed(unsigned int key) { return Word(key) && !Word(key + KEY_BEFORE); }
+
+static void Sound(int id)
+{
+    ((void (__cdecl *)(int, int, int, int, int, int))MENU_SOUND)(0xF, id, 0x1000, 0x2000, 0x2000, 0);
+}
+
+/* A line centred at x, y of the 320 x 256 screen; font 0 small (proportional), 1 the titles'. Returns its width.
+ * The game's drawing lists show what was added last behind: texts first, then their panel. */
+static int Text(int font, int x, int y, const char *s, int r, int g, int b, int layer)
+{
+    *(volatile int *)0x004AF598u = 1;                                  /* proportional widths */
+    return ((int (__cdecl *)(int, int, int, const char *, int, int, int, int, int, int, int))MENU_TEXT)(
+        font, x, y, s, r, g, b, 1, layer, 0x1000, 0x1000);
+}
+
+static void Panel(int x, int y, int w, int h, int r, int g, int b)
+{
+    ((void (__cdecl *)(int, int, int, int, int, int, int))MENU_PANEL)(x, y, w, h, r, g, b);
+}
+
+/* A menu line in the game's colours, pulsing when highlighted; darker when it cannot be changed. */
+static int Item(int y, const char *s, int selected, int dim)
+{
+    int v = 0x40;
+    if (selected) {
+        v = (((int (__cdecl *)(int))MENU_SINE)(Word(MENU_PULSE) << 8) >> 7) + 0x9F;
+        v = v < 0 ? -v : v;
+    }
+    if (dim)
+        v = v * 2 / 5;
+    return Text(0, 0xA0, y, s, v, v / 2, v / 4, -1);
+}
+
+static int Language(void)
+{
+    int l = Word(LANGUAGE);
+    return l >= 0 && l < 6 ? l : 0;
+}
+
+static void OptionText(int row, char *out, int size)
+{
+    int l = Language(), on = -1, value = 0, ok = 1;
+    switch (row) {
+    case O_FPS:    ok = g_interp_ok; value = g_native; break;
+    case O_INTERP:
+        ok = g_interp_ok;
+        if (ok && (g_native != 60 || g_wanted_fps <= 60))
+            on = 0;                                      /* "OFF" */
+        else
+            value = g_wanted_fps;
+        break;
+    case O_CAMERA: ok = g_camera_ok; on = g_steadycam; break;
+    case O_CARS:   ok = g_cars_ok;   on = g_steadycars; break;
+    case O_DEPTH:  ok = g_persp;     on = g_depthbuf; break;
+    case O_SORT:   ok = g_persp;     on = g_sort; break;
+    case O_FOV:    ok = g_fov_ok;    value = g_fov ? g_fov : FovDefaultOf(FovNatural()); break;
+    default:       snprintf(out, size, "%s", g_label[l][row]); return;
+    }
+    {   /* the defaults: 60 fps, interpolation to 120, steady camera and cars, depth buffer, sorting on, the screen's
+         * view */
+        int is_default = 0;
+        switch (row) {
+        case O_FPS:    is_default = value == 60; break;
+        case O_INTERP: is_default = on < 0 && value == 120; break;
+        case O_FOV:   is_default = !g_fov; break;
+        default:      is_default = on > 0; break;
+        }
+        const char *d = ok && is_default ? g_default[l] : "";
+        if (!ok)
+            snprintf(out, size, "%s: -", g_label[l][row]);
+        else if (on >= 0)
+            snprintf(out, size, "%s: %s%s", g_label[l][row], g_onoff[l][on != 0], d);
+        else
+            snprintf(out, size, "%s: %d%s", g_label[l][row], value, d);
+    }
+}
+
+/* FOV-BEGIN */
+/* The next multiple of 5 degrees from "fov" (dir 1) or the one before (-1), round from 60 to "max". */
+static int FovStep(int fov, int dir, int max)
+{
+    int v = dir > 0 ? (fov / 5 + 1) * 5 : ((fov + 4) / 5 - 1) * 5;
+    return v > max ? 60 : v < 60 ? max : v;
+}
+/* FOV-END */
+
+/* The option of "row" one step on (dir 1) or back (-1), applied and written to the INI. */
+static void Change(int row, int dir)
+{
+    static const int k_native[3] = {30, 35, 60};
+    static const int k_rates[] = {60, 75, 90, 100, 120, 144, 165, 180, 240, 360};   /* 60: off */
+    int v, lo;
+    switch (row) {
+    case O_FPS:                                  /* 30, 35, 60 */
+        if (!g_interp_ok) return;
+        for (v = 0; v < 2 && k_native[v] < g_native; v++)
+            ;
+        g_native = k_native[(v + dir + 3) % 3];
+        SetRates();
+        IniSetInt("NativeFPS", g_native);
+        break;
+    case O_INTERP:                               /* only with 60 native frames */
+        if (!g_interp_ok || g_native != 60) return;
+        v = (int)(sizeof k_rates / sizeof *k_rates);
+        for (lo = 0; lo < v && k_rates[lo] < g_wanted_fps; lo++)
+            ;
+        if (dir < 0 || (lo < v && k_rates[lo] == g_wanted_fps))
+            lo += dir;                           /* else: a value from the INI, up to the next one of the list */
+        g_wanted_fps = k_rates[(lo + v) % v];
+        SetRates();
+        if (g_wanted_fps > 60)
+            IniSetInt("FrameRate", g_wanted_fps);
+        else
+            IniSet("FrameRate", "off");
+        break;
+    case O_CAMERA:
+        if (!g_camera_ok) return;
+        SetSteadyCamera(!g_steadycam);
+        IniSet("SteadyCamera", g_steadycam ? "on" : "off");
+        break;
+    case O_CARS:
+        if (!g_cars_ok) return;
+        SetSteadyCars(!g_steadycars);
+        IniSet("SteadyCars", g_steadycars ? "on" : "off");
+        break;
+    case O_DEPTH:
+        if (!g_persp) return;
+        g_depthbuf = !g_depthbuf;
+        IniSet("DepthBuffer", g_depthbuf ? "on" : "off");
+        break;
+    case O_SORT:
+        if (!g_persp) return;
+        g_sort = !g_sort;
+        IniSet("SortByTexture", g_sort ? "on" : "off");
+        break;
+    case O_FOV:
+        if (!g_fov_ok) return;
+        v = FovDefaultOf(FovNatural());
+        v = FovStep(g_fov ? g_fov : v, dir, g_fov_can_widen ? 170 : v);
+        SetFov(v, 0);
+        Log("TEMP menu: field of view %d (0 = auto)", g_fov);
+        if (g_fov)
+            IniSetInt("FieldOfView", g_fov);
+        else
+            IniSet("FieldOfView", "auto");
+        break;
+    default:
+        return;
+    }
+    Sound(SOUND_MOVE);
+}
+
+static void DrawPage(void)
+{
+    char text[64];
+    int i, w, widest;
+    Text(1, 0xA0, 0x54, "BUGGYTWEAKS", 0x7F, 0x7F, 0x7F, 1);
+    widest = Text(1, 0xA2, 0x56, "BUGGYTWEAKS", 0x7F, 0x7F, 0x7F, 2);
+    for (i = 0; i < O_N; i++) {
+        OptionText(i, text, sizeof text);
+        w = Item(0x6C + i * 12, text, i == g_row, i == O_INTERP && g_native != 60);
+        if (w > widest)
+            widest = w;
+    }
+    widest += 0x20;
+    Panel(0xA0 - widest / 2, 0x3B, widest, 0x6C + (O_N - 1) * 12 + 0x10 - 0x3B, 0x3F, 0x7F, 0x7F);
+}
+
+/* MENUORDER-BEGIN */
+/* The pause menu shows 1..5, 7 (the mod's), 6 (quit), and in a level 8 (the mod's quit to desktop). "before" the
+ * highlighted item and "after" what the game's own up or down made of it (it knows 1..6, and may skip item 2): the
+ * item it should be. */
+static int MenuOrder(int before, int after, int up, int down, int exit)
+{
+    if (after == before || up == down)
+        return after;
+    if (down)
+        return before == 5 ? 7 : before == 7 ? 6 : before == 6 && exit ? 8 : before == 8 ? 1 : after;
+    return before == 1 && exit ? 8 : before == 8 ? 6 : before == 6 ? 7 : before == 7 ? 5 : after;
+}
+/* MENUORDER-END */
+
+/* FUN_004636E4: 0 in the hub world (game state 2), 1 in a race or level (states 6 and 7), -1 elsewhere (no menu). In
+ * the hub the game's own QUIT (string 10) already quits to the desktop; in a level it (string 9) goes back to the
+ * hub, and the mod adds item 8 under the hub's wording. Called through a volatile pointer (see g_menu_frame). */
+static int (__cdecl *volatile g_menu_place)(void) = (int (__cdecl *)(void))0x004636E4u;
+static int InLevel(void) { return g_menu_place() > 0; }
+
+/* The game's frame of its menu, then its up and down put in the shown order. The frame is called through a volatile
+ * pointer: GCC 16 took the call through the constant address for undefined behaviour and left the whole branch out
+ * (the code ran on past the function's end whenever the menu was closed). */
+static void (__cdecl *volatile g_menu_frame)(int) = (void (__cdecl *)(int))MENU_FRAME;
+
+static void GameMenu(int split)
+{
+    int before = Word(MENU_ITEM), after, up = Pressed(KEY_UP), down = Pressed(KEY_DOWN);
+    g_menu_frame(split);
+    after = Word(MENU_ITEM);
+    if (before && after && !Word(MENU_SLIDER) && !Word(MENU_CONFIRM))
+        *(volatile int *)MENU_ITEM = MenuOrder(before, after, up, down, InLevel());
+}
+
+/* In place of the two calls of the pause menu's frame. */
+static void __cdecl __attribute__((force_align_arg_pointer)) ModMenu(int split)
+{
+    {                                                                                   /* TEMP */
+        static int last_item = -1, last_page = -1, lines;
+        if ((Word(MENU_ITEM) != last_item || g_page != last_page) && lines < 200) {
+            lines++;
+            Log("TEMP menu: frame %u, item %d, page %d, row %d, slider %d, confirm %d, keys up %d down %d enter %d "
+                "pause %d, split %d, video mode %#x", g_frame, Word(MENU_ITEM), g_page, g_row, Word(MENU_SLIDER),
+                Word(MENU_CONFIRM), Word(KEY_UP), Word(KEY_DOWN), Word(KEY_ENTER), Word(KEY_PAUSE), split,
+                Word(VIDEO_MODE));
+            last_item = Word(MENU_ITEM);
+            last_page = g_page;
+        }
+    }
+    if (Word(MENU_ITEM) == 8 && !InLevel())
+        *(volatile int *)MENU_ITEM = 6;          /* no item 8 in the hub world */
+    if (Word(MENU_ITEM) == 8 && Pressed(KEY_ENTER) && !Word(MENU_SLIDER) && !Word(MENU_CONFIRM)) {
+        Log("Pause menu: exit to desktop");
+        QuickExit(0);                /* empties and stops the render thread first */
+    }
+    if (Word(MENU_ITEM) != 7)
+        g_page = 0;                  /* closed by the game */
+    else if (!g_page) {
+        if (Pressed(KEY_ENTER) && !Word(MENU_SLIDER) && !Word(MENU_CONFIRM)) {
+            g_page = 1;
+            g_row = 0;
+            Sound(SOUND_SELECT);
+        }
+    } else if (Pressed(KEY_PAUSE) || (g_row == O_BACK && Pressed(KEY_ENTER))) {
+        if (Pressed(KEY_PAUSE))
+            Sound(SOUND_SELECT);     /* for Enter the game's menu plays it */
+        g_page = 0;
+    } else {
+        if (Pressed(KEY_UP)) {
+            g_row = (g_row + O_N - 1) % O_N;
+            Sound(SOUND_MOVE);
+        }
+        if (Pressed(KEY_DOWN)) {
+            g_row = (g_row + 1) % O_N;
+            Sound(SOUND_MOVE);
+        }
+        if (Pressed(KEY_LEFT))
+            Change(g_row, -1);
+        else if (Pressed(KEY_RIGHT) || Pressed(KEY_ENTER))
+            Change(g_row, 1);
+    }
+    if (!g_page) {
+        GameMenu(split);
+        return;
+    }
+    ++*(volatile int *)MENU_PULSE;
+    if (*(volatile int *)VIDEO_MODE != 0x67) {
+        ((void (__cdecl *)(void))SPARKS_MOVE)();
+        ((void (__cdecl *)(void))SPARKS_DRAW)();
+    }
+    DrawPage();
+}
+
+/* A network game's onlookers cannot move in the menu: no line for them. */
+static int MenuShown(void) { return !(Word(NETWORK) && Word(0x004A27CCu)); }
+
+/* In place of the two calls that draw the game's QUIT line: one line lower, the mod's takes its place. */
+static int __cdecl __attribute__((force_align_arg_pointer)) ModQuit(int font, int x, int y, int word, int r, int g,
+                                                                    int b, int one, int layer, int sx, int sy)
+{
+    if (MenuShown())
+        y += 12;
+    return ((int (__cdecl *)(int, int, int, int, int, int, int, int, int, int, int))MENU_WORD)(
+        font, x, y, word, r, g, b, one, layer, sx, sy);
+}
+
+/* In place of the pause menu's panel call: the mod's two lines first (where QUIT was, which is now 12 lower, and
+ * below QUIT), then the panel two lines taller, and wider if the last line needs it. */
+static void __cdecl __attribute__((force_align_arg_pointer)) ModPanel(int x, int y, int w, int h, int r, int g, int b)
+{
+    x = (short)x;                    /* the game passes 16-bit values */
+    y = (short)y;
+    w = (short)w;
+    h = (short)h;
+    if (MenuShown()) {
+        Item(h + 0x24, "BUGGYTWEAKS", Word(MENU_ITEM) == 7, 0);
+        h += 12;
+        if (InLevel()) {                         /* the game's own words for the hub's QUIT (string 10) */
+            int v = 0x40, wide;
+            if (Word(MENU_ITEM) == 8) {
+                v = (((int (__cdecl *)(int))MENU_SINE)(Word(MENU_PULSE) << 8) >> 7) + 0x9F;
+                v = v < 0 ? -v : v;
+            }
+            wide = ((int (__cdecl *)(int, int, int, int, int, int, int, int, int, int, int))MENU_WORD)(
+                0, 0xA0, h + 0x24 + 12, 10, v, v / 2, v / 4, 1, -1, 0x1000, 0x1000) + 0x20;
+            if (wide > w) {
+                x -= (wide - w) / 2;
+                w = wide;
+            }
+            h += 12;
+        }
+    }
+    Panel(x, y, w, h, r, g, b);
+}
+
+static int PatchMenu(void)
+{
+    static const unsigned int frame[2] = {0x40A1B0, 0x40A1C3}, panel[2] = {0x460729, 0x46075B},
+                              quit[2] = {0x46067F, 0x4606C7};
+    static const unsigned char down[7] = {0x83, 0x3D, 0xDC, 0x23, 0x4A, 0x00, 0x06};
+    static const unsigned char up[10] = {0xC7, 0x05, 0xDC, 0x23, 0x4A, 0x00, 0x06, 0x00, 0x00, 0x00};
+    int i;
+    for (i = 0; i < 2; i++)
+        if (!Calls(frame[i], MENU_FRAME) || !Calls(panel[i], MENU_PANEL) || !Calls(quit[i], MENU_WORD))
+            return 0;
+    if (memcmp((const void *)0x46107E, down, sizeof down) || memcmp((const void *)0x46103D, up, sizeof up))
+        return 0;                    /* MenuOrder relies on the game wrapping at 6 */
+    for (i = 0; i < 2; i++)          /* the frame's last: without it the line cannot be reached */
+        if (!HookCall(quit[i], MENU_WORD, (const void *)ModQuit) ||
+            !HookCall(panel[i], MENU_PANEL, (const void *)ModPanel) ||
+            !HookCall(frame[i], MENU_FRAME, (const void *)ModMenu))
+            return 0;
+    return 1;
+}
+
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
 {
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         char *s;
-        int wide, limiter, subpixel = 0, parts, camera, cars = 0;
+        int wide, limiter, subpixel = 0, camera, cars = 0;
         DisableThreadLibraryCalls(inst);
         GetModuleFileNameA(inst, g_ini, sizeof g_ini);
         s = strrchr(g_ini, '.'); if (s) strcpy(s, ".ini");
         strcpy(g_logpath, g_ini); s = strrchr(g_logpath, '.'); if (s) strcpy(s, ".log");
         DeleteFileA(g_logpath);
         Log("BuggyTweaks %s", VERSION);
+        AddVectoredExceptionHandler(1, CrashReport);   /* TEMP */
         QueryPerformanceFrequency(&g_freq);
         timeBeginPeriod(1);
         ReadIni();
@@ -6123,7 +7264,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             else
                 Log("Wide screen: 2D list calls not as expected, HUD and menus stay stretched");
             break;
-        case -1: Log("Wide screen: 4:3 or narrower desktop, 3D left as it is"); break;
+        case -1: Log("Wide screen: 4:3 or narrower picture, 3D left as it is"); break;
         case -2: Log("Wide screen: off (INI), 3D and HUD left as they are"); break;
         default: Log("Wide screen: projection code not as expected, 3D left as it is");
         }
@@ -6141,19 +7282,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         g_interp_states = (unsigned int)GetPrivateProfileIntA("BuggyTweaks", "InterpStates", 0, g_ini) & 0xFFFFu;
         g_shrink = GetPrivateProfileIntA("BuggyTweaks", "UVShrink", 8, g_ini);
         if (g_shrink < 0 || g_shrink > 16) g_shrink = 8;
-        if (subpixel) {
-            int fov = GetPrivateProfileIntA("BuggyTweaks", "MaxFOV", 170, g_ini);
-            double t, open = wide == 1 ? g_k : 1.0;   /* tan of the half angle Hor+ shows: 1 at 4:3 (90 degrees) */
-            if (fov < 60) fov = 60;
-            if (fov > 170) fov = 170;
-            t = tan(fov * 3.14159265358979 / 360.0);
-            g_zoom = open > t ? open / t : 1.0;
-            if (g_zoom > 1.0)
-                Log("Field of view: %d degrees horizontally (Hor+ showed %.0f), 3D zoomed x%.3f", fov,
-                    atan(open) * 360.0 / 3.14159265358979, g_zoom);
-            else
-                Log("Field of view: %.0f degrees horizontally, under MaxFOV %d", atan(open) * 360.0 / 3.14159265358979, fov);
-        }
+        g_wide = wide == 1;
         {
             int fine = Wanted("FineCamera"), persp = Wanted("PerspectiveCorrect");
             int finesub = g_finesub, ends;
@@ -6233,15 +7362,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         else
             Log("Both halves: ground code not as expected, left as it is");
         g_camlog = GetPrivateProfileIntA("BuggyTweaks", "CamLog2", 0, g_ini) != 0;    /* TEMP diagnostic */
-        {
-            int rate = GetPrivateProfileIntA("BuggyTweaks", "FrameRate", 120, g_ini);
-            rate = rate < 60 ? 60 : rate > 360 ? 360 : rate;
-            parts = rate / g_rate;       /* whole frames per step */
-            if (parts < 1) parts = 1;
-        }
-        g_steadycam = Wanted("SteadyCamera");
-        camera = (g_steadycam || parts > 1) && PatchSteadyCamera();
-        g_steadycam = g_steadycam && camera;
+        camera = PatchSteadyCamera();
+        g_camera_ok = camera;
+        g_steadycam = Wanted("SteadyCamera") && camera;
         if (!Wanted("SteadyCamera"))
             Log("Steady camera: off");
         else if (camera)
@@ -6250,8 +7373,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             Log("Steady camera: frame code not as expected, camera left as it is");
         {
             int steady = Wanted("SteadyCars"), exact = Wanted("ExactCars");
-            int hooked = (steady || (exact && g_persp) || parts > 1) && PatchSteadyCars();
+            int hooked = PatchSteadyCars();
             cars = hooked;
+            g_cars_ok = hooked;
             g_steadycars = steady && hooked;
             g_exactcars = exact && g_persp && hooked;
             if (!steady)
@@ -6270,19 +7394,37 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
                 Log("Exact cars: car drawing calls not as expected, cars stay on whole subpixels");
         }
         g_narrow2d = wide == 1 && Calls(0x40B769, (unsigned int)(UINT_PTR)DrawOTag2D);
-        if (parts <= 1)
-            Log("Interpolation: off (FrameRate under twice LogicRate), one frame per step");
-        else if (!limiter || !subpixel || !camera || !cars || (wide == 1 && !g_narrow2d))
-            Log("Interpolation: needs the frame limiter patch, subpixel precision (3dfx renderer) and the camera and "
-                "car hooks; one frame per step");
+        if (!limiter || !subpixel || !camera || !cars || (wide == 1 && !g_narrow2d))
+            Log("Frame rate: needs the frame limiter patch, subpixel precision (3dfx renderer) and the camera and "
+                "car hooks; one frame per step, NativeFPS and FrameRate not used");
         else if (!PatchInterpolation())
-            Log("Interpolation: code not as expected, one frame per step");
-        else {
-            g_parts = parts;
-            Log("Interpolation: %d frames per second in races (%d per step of %d): camera and cars in between, the "
-                "rest of the scene and the HUD as in the step; menus, pause, split screen and cuts at %d",
-                parts * g_rate, parts, g_rate, g_rate);
+            Log("Frame rate: code not as expected, one frame per step");
+        else
+            g_interp_ok = 1;
+        ReadRates();
+        if (g_interp_ok) {
+            if (g_fps > g_rate)
+                Log("Frame rate: native %d, interpolated to %d frames per second in races over %d logic steps: camera "
+                    "and cars in between, the rest of the scene and the HUD as in the step; menus, pause, split screen "
+                    "and cuts at %d", g_native, g_fps, g_rate, g_rate);
+            else
+                Log("Frame rate: native %d over %d logic steps, no interpolation", g_fps, g_rate);
         }
+        g_speed_ok = limiter;
+        g_fov_ok = subpixel;
+        if (g_fov_ok) {
+            g_hx_base = g_hx;
+            g_hy_base = g_hy;
+            g_fov_can_widen = camera && GetPrivateProfileIntA("BuggyTweaks", "TempWiden", 1, g_ini) && PatchFrustum();   /* TEMP test */
+            if (!g_fov_can_widen)
+                Log("Field of view: camera or culling code not as expected, the view can only be narrowed");
+            SetFov(ReadFov(), 1);
+        }
+        IniChanged();                                /* remember the file as read */
+        if (GetPrivateProfileIntA("BuggyTweaks", "TempMenu", 1, g_ini) && PatchMenu())   /* TEMP test */
+            Log("Pause menu: BUGGYTWEAKS item added; INI changes are picked up while running");
+        else
+            Log("Pause menu code not as expected: no BUGGYTWEAKS item");
         if (g_profile)
             Log("TEMP profile: a line per frame over %.1f ms and a summary per second", PROF_SLOW_MS);
         if (g_sampling)
